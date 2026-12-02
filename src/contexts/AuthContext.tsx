@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import type { Session, User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '@/lib/supabase';
 import type { Profile } from '@/types/database';
@@ -8,6 +8,8 @@ interface AuthContextValue {
   user: User | null;
   profile: Profile | null;
   loading: boolean;
+  profileLoading: boolean;
+  profileError: string | null;
   isConfigured: boolean;
   isPasswordRecovery: boolean;
   serverClockOffsetMs: number;
@@ -33,8 +35,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [profileLoading, setProfileLoading] = useState<boolean>(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
   const [serverClockOffsetMs, setServerClockOffsetMs] = useState<number>(0);
+
+  const loadedUserIdRef = useRef<string | null>(null);
 
   const syncServerClock = useCallback(async () => {
     if (!supabase) return;
@@ -53,7 +59,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const loadProfile = useCallback(async (userId: string) => {
-    if (!supabase) return null;
+    if (!supabase) return { profile: null as Profile | null, error: null as string | null };
     const { data, error } = await supabase
       .from('profiles')
       .select('*')
@@ -61,16 +67,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       .maybeSingle();
     if (error) {
       console.error('Failed to load user profile:', error.message);
-      return null;
+      return { profile: null, error: error.message };
     }
-    return (data as Profile | null) ?? null;
+    if (!data) {
+      return {
+        profile: null,
+        error: 'User profile was not found. Please contact your administrator.',
+      };
+    }
+    return { profile: data as Profile, error: null };
   }, []);
+
+  const syncUserContext = useCallback(
+    async (userId: string, showSpinner: boolean) => {
+      if (showSpinner) {
+        setProfileLoading(true);
+      }
+      setProfileError(null);
+      try {
+        const [profileRes] = await Promise.all([loadProfile(userId), syncServerClock()]);
+        loadedUserIdRef.current = profileRes.profile ? userId : null;
+        setProfile(profileRes.profile);
+        setProfileError(profileRes.error);
+      } finally {
+        setProfileLoading(false);
+      }
+    },
+    [loadProfile, syncServerClock],
+  );
 
   const refreshProfile = useCallback(async () => {
     if (!user) return;
-    const nextProfile = await loadProfile(user.id);
-    setProfile(nextProfile);
-  }, [loadProfile, user]);
+    await syncUserContext(user.id, false);
+  }, [syncUserContext, user]);
 
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
@@ -91,11 +120,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(currentSession?.user ?? null);
 
         if (currentSession?.user) {
-          const [prof] = await Promise.all([
+          setProfileLoading(true);
+          const [profileRes] = await Promise.all([
             loadProfile(currentSession.user.id),
             syncServerClock(),
           ]);
-          if (active) setProfile(prof);
+          if (active) {
+            loadedUserIdRef.current = profileRes.profile ? currentSession.user.id : null;
+            setProfile(profileRes.profile);
+            setProfileError(profileRes.error);
+            setProfileLoading(false);
+          }
         }
       } finally {
         if (active) setLoading(false);
@@ -111,19 +146,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       }
+
       setSession(nextSession);
       setUser(nextSession?.user ?? null);
 
       if (nextSession?.user) {
+        const userChanged = loadedUserIdRef.current !== nextSession.user.id;
+        if (userChanged) {
+          setProfileLoading(true);
+          setProfile(null);
+        }
         void (async () => {
-          const [prof] = await Promise.all([
+          const [profileRes] = await Promise.all([
             loadProfile(nextSession.user.id),
             syncServerClock(),
           ]);
-          if (active) setProfile(prof);
+          if (!active) return;
+          loadedUserIdRef.current = profileRes.profile ? nextSession.user.id : null;
+          setProfile(profileRes.profile);
+          setProfileError(profileRes.error);
+          setProfileLoading(false);
         })();
       } else {
+        loadedUserIdRef.current = null;
         setProfile(null);
+        setProfileError(null);
+        setProfileLoading(false);
       }
     });
 
@@ -140,11 +188,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signIn = async (email: string, password: string) => {
     if (!supabase) return { error: 'Supabase is not configured.' };
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
       email: email.trim(),
       password,
     });
-    return { error: error ? error.message : null };
+    if (error) {
+      return { error: error.message };
+    }
+    if (data.user) {
+      await syncUserContext(data.user.id, true);
+    }
+    return { error: null };
   };
 
   const signUp = async ({
@@ -208,7 +262,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
+    loadedUserIdRef.current = null;
     setProfile(null);
+    setProfileError(null);
+    setProfileLoading(false);
     setSession(null);
     setUser(null);
   };
@@ -222,6 +279,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         profile,
         loading,
+        profileLoading,
+        profileError,
         isConfigured: isSupabaseConfigured,
         isPasswordRecovery,
         serverClockOffsetMs,

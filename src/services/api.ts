@@ -391,7 +391,7 @@ export async function inviteTeamMember(payload: {
 }): Promise<InviteResult> {
   const client = requireSupabase();
   const email = payload.email.trim().toLowerCase();
-  const redirectTo = `${window.location.origin}/signup`;
+  const redirectTo = `${window.location.origin}/reset-password?mode=invite`;
 
   // 1. Try Supabase Edge Function (sends Supabase Auth invite email via Service Role)
   try {
@@ -415,7 +415,14 @@ export async function inviteTeamMember(payload: {
         note: data.warning as string | undefined,
       };
     }
-  } catch {
+
+    if (error && (error as { context?: { status?: number } }).context?.status === 403) {
+      throw new Error('Only active admins can invite team members.');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Only active admins')) {
+      throw err;
+    }
     // Edge function may not be deployed yet; fallback to direct invitation record
   }
 

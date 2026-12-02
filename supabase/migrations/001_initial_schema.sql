@@ -113,9 +113,15 @@ CREATE INDEX IF NOT EXISTS idx_tasks_project
 -- 2. Helper Functions & Triggers
 -- ----------------------------------------------------------------------------
 
+-- Drop dependent trigger first if re-running after a partial previous execution,
+-- then remove the misnamed function so no orphaned/duplicate function remains.
+DROP TRIGGER IF EXISTS trg_profiles_prevent_priv_escalation ON public.profiles;
+DROP FUNCTION IF EXISTS public.prevent_non_admin_profile_privilege_change();
+
 CREATE OR REPLACE FUNCTION public.set_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 BEGIN
   NEW.updated_at = now();
@@ -152,7 +158,7 @@ AS $$
   );
 $$;
 
-CREATE OR REPLACE FUNCTION public.prevent_non_admin_profile_privilege_change()
+CREATE OR REPLACE FUNCTION public.prevent_non_admin_profile_change()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -211,13 +217,13 @@ BEGIN
     ELSE
       v_role := 'employee';
     END IF;
-    v_full_name := COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'full_name'), ''), split_part(NEW.email, '@', 1));
+    v_full_name := COALESCE(NULLIF(trim(NEW.raw_user_meta_data->>'full_name'), ''), split_part(COALESCE(NEW.email, ''), '@', 1));
   END IF;
 
   INSERT INTO public.profiles (id, email, full_name, role, status, department, job_title, timezone)
   VALUES (
     NEW.id,
-    lower(NEW.email),
+    lower(COALESCE(NEW.email, '')),
     v_full_name,
     v_role,
     'active',
@@ -237,6 +243,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.validate_time_entry_consistency()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 DECLARE
   v_task_project_id uuid;
@@ -476,6 +483,7 @@ CREATE OR REPLACE FUNCTION public.get_server_now()
 RETURNS timestamptz
 LANGUAGE sql
 STABLE
+SET search_path = public
 AS $$
   SELECT now();
 $$;
@@ -678,6 +686,13 @@ BEGIN
 
   IF v_entry.status NOT IN ('running', 'paused') THEN
     RAISE EXCEPTION 'Timer is already completed.';
+  END IF;
+
+  IF p_project_id IS NOT NULL AND NOT public.is_admin() AND NOT EXISTS (
+    SELECT 1 FROM public.project_members
+    WHERE project_id = p_project_id AND user_id = v_user_id
+  ) THEN
+    RAISE EXCEPTION 'You are not assigned to this project.';
   END IF;
 
   IF v_entry.status = 'running' THEN

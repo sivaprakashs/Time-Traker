@@ -3,8 +3,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Edit2,
   FileSpreadsheet,
   Loader2,
+  Trash2,
 } from 'lucide-react';
 import {
   Bar,
@@ -17,7 +19,9 @@ import {
 } from 'recharts';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/ui/toast';
+import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
 import {
+  deleteTimeEntry,
   fetchProjectsBundle,
   fetchTeamProfiles,
   fetchTimeEntries,
@@ -57,7 +61,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import type { Profile, Project, TimeEntryWithRelations } from '@/types/database';
+import type { Profile, Project, Task, TimeEntryWithRelations } from '@/types/database';
 
 type ViewMode = 'daily' | 'weekly' | 'monthly' | 'custom';
 const ALL_VALUE = '__all__';
@@ -75,10 +79,12 @@ export function ReportsPage() {
   const [employeeFilter, setEmployeeFilter] = useState<string>(ALL_VALUE);
 
   const [projects, setProjects] = useState<Project[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
   const [teamProfiles, setTeamProfiles] = useState<Profile[]>([]);
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
   const [monthlyTotalSeconds, setMonthlyTotalSeconds] = useState<number>(0);
   const [loading, setLoading] = useState(true);
+  const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
 
   const dateRange = useMemo(() => {
     if (viewMode === 'daily') {
@@ -99,7 +105,7 @@ export function ReportsPage() {
   const monthBounds = useMemo(() => getISTMonthBounds(anchorDate), [anchorDate]);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || !profile) return;
     void (async () => {
       try {
         const [bundle, profilesList] = await Promise.all([
@@ -107,15 +113,16 @@ export function ReportsPage() {
           isAdmin ? fetchTeamProfiles() : Promise.resolve([] as Profile[]),
         ]);
         setProjects(bundle.projects);
+        setTasks(bundle.tasks);
         setTeamProfiles(profilesList);
       } catch {
         // Handled cleanly in main fetch
       }
     })();
-  }, [isAdmin, user]);
+  }, [isAdmin, profile, user]);
 
   const loadReports = useCallback(async () => {
-    if (!user) return;
+    if (!user || !profile) return;
     setLoading(true);
     try {
       const targetUserId = isAdmin
@@ -163,6 +170,7 @@ export function ReportsPage() {
     isAdmin,
     monthBounds.end,
     monthBounds.start,
+    profile,
     projectFilter,
     toast,
     user,
@@ -179,8 +187,9 @@ export function ReportsPage() {
     [entries, nowMs],
   );
 
-  // Employee-wise summary
+  // Employee-wise summary (Admin only)
   const employeeSummary = useMemo(() => {
+    if (!isAdmin) return [];
     const map = new Map<
       string,
       { id: string; name: string; email: string; entriesCount: number; seconds: number }
@@ -189,8 +198,8 @@ export function ReportsPage() {
       const id = e.user_id;
       const existing = map.get(id) ?? {
         id,
-        name: e.profile?.full_name || e.profile?.email || profile?.full_name || 'Member',
-        email: e.profile?.email || profile?.email || '',
+        name: e.profile?.full_name || e.profile?.email || 'Member',
+        email: e.profile?.email || '',
         entriesCount: 0,
         seconds: 0,
       };
@@ -199,7 +208,22 @@ export function ReportsPage() {
       map.set(id, existing);
     }
     return Array.from(map.values()).sort((a, b) => b.seconds - a.seconds);
-  }, [entries, nowMs, profile?.email, profile?.full_name]);
+  }, [entries, isAdmin, nowMs]);
+
+  const handleDeleteEntry = async (entryId: string) => {
+    if (!window.confirm('Delete this time entry permanently?')) return;
+    try {
+      await deleteTimeEntry(entryId);
+      toast({ title: 'Time entry deleted' });
+      await loadReports();
+    } catch (err) {
+      toast({
+        title: 'Delete failed',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    }
+  };
 
   // Project-wise summary
   const projectSummary = useMemo(() => {
@@ -493,46 +517,48 @@ export function ReportsPage() {
         </CardContent>
       </Card>
 
-      {/* Employee-wise & Project-wise Breakdown */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-semibold">Employee-wise Working Hours</CardTitle>
-          </CardHeader>
-          <CardContent className="p-0">
-            {employeeSummary.length === 0 ? (
-              <p className="py-8 text-center text-xs text-muted-foreground">
-                No hours recorded for this filter.
-              </p>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Employee</TableHead>
-                    <TableHead className="text-right">Entries</TableHead>
-                    <TableHead className="text-right">Hours</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {employeeSummary.map((emp) => (
-                    <TableRow key={emp.id}>
-                      <TableCell>
-                        <p className="font-medium leading-none">{emp.name}</p>
-                        {emp.email && (
-                          <p className="mt-1 text-xs text-muted-foreground">{emp.email}</p>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-right text-xs">{emp.entriesCount}</TableCell>
-                      <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
-                        {formatDurationHuman(emp.seconds)} ({formatHoursDecimal(emp.seconds)}h)
-                      </TableCell>
+      {/* Employee-wise (Admin only) & Project-wise Breakdown */}
+      <div className={isAdmin ? 'grid gap-4 lg:grid-cols-2' : 'grid gap-4'}>
+        {isAdmin && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-sm font-semibold">Employee-wise Working Hours</CardTitle>
+            </CardHeader>
+            <CardContent className="p-0">
+              {employeeSummary.length === 0 ? (
+                <p className="py-8 text-center text-xs text-muted-foreground">
+                  No hours recorded for this filter.
+                </p>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Employee</TableHead>
+                      <TableHead className="text-right">Entries</TableHead>
+                      <TableHead className="text-right">Hours</TableHead>
                     </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-          </CardContent>
-        </Card>
+                  </TableHeader>
+                  <TableBody>
+                    {employeeSummary.map((emp) => (
+                      <TableRow key={emp.id}>
+                        <TableCell>
+                          <p className="font-medium leading-none">{emp.name}</p>
+                          {emp.email && (
+                            <p className="mt-1 text-xs text-muted-foreground">{emp.email}</p>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right text-xs">{emp.entriesCount}</TableCell>
+                        <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
+                          {formatDurationHuman(emp.seconds)} ({formatHoursDecimal(emp.seconds)}h)
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </CardContent>
+          </Card>
+        )}
 
         <Card>
           <CardHeader>
@@ -605,6 +631,7 @@ export function ReportsPage() {
                   <TableHead>Time (IST)</TableHead>
                   <TableHead>Type</TableHead>
                   <TableHead className="text-right">Duration</TableHead>
+                  {isAdmin && <TableHead className="text-right">Actions</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -650,6 +677,35 @@ export function ReportsPage() {
                     <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
                       {formatDurationHMS(computeEffectiveSeconds(entry, nowMs))}
                     </TableCell>
+                    {isAdmin && (
+                      <TableCell className="text-right whitespace-nowrap">
+                        {entry.status === 'completed' ? (
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => setEditingEntry(entry)}
+                              title="Edit time entry"
+                            >
+                              <Edit2 className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              onClick={() => void handleDeleteEntry(entry.id)}
+                              title="Delete time entry"
+                              className="text-destructive hover:text-destructive"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        ) : (
+                          <Badge variant="secondary" className="text-[10px] capitalize">
+                            {entry.status}
+                          </Badge>
+                        )}
+                      </TableCell>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>
@@ -657,6 +713,21 @@ export function ReportsPage() {
           )}
         </CardContent>
       </Card>
+
+      {isAdmin && (
+        <TimeEntryFormDialog
+          open={Boolean(editingEntry)}
+          onOpenChange={(open) => !open && setEditingEntry(null)}
+          projects={projects}
+          tasks={tasks}
+          targetUserId={editingEntry?.user_id || user?.id || ''}
+          targetUserLabel={
+            editingEntry?.profile?.full_name || editingEntry?.profile?.email || undefined
+          }
+          editingEntry={editingEntry}
+          onSaved={loadReports}
+        />
+      )}
     </div>
   );
 }

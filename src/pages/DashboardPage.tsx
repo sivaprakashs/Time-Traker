@@ -62,7 +62,7 @@ export function DashboardPage() {
   const monthBounds = useMemo(() => getISTMonthBounds(todayIST), [todayIST]);
 
   const loadDashboard = useCallback(async () => {
-    if (!user) return;
+    if (!user || !profile) return;
     setLoading(true);
     setError(null);
     try {
@@ -72,11 +72,12 @@ export function DashboardPage() {
 
       const [entriesData, summaryData] = await Promise.all([
         fetchTimeEntries({
+          userId: isAdmin ? undefined : user.id,
           startDate: fetchStart,
           endDate: fetchEnd,
           includeActive: true,
         }),
-        fetchTeamDashboardSummary(),
+        isAdmin ? fetchTeamDashboardSummary() : Promise.resolve(null),
       ]);
 
       setEntries(entriesData);
@@ -86,7 +87,7 @@ export function DashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [monthBounds.end, monthBounds.start, user, weekBounds.end, weekBounds.start]);
+  }, [isAdmin, monthBounds.end, monthBounds.start, profile, user, weekBounds.end, weekBounds.start]);
 
   useEffect(() => {
     void loadDashboard();
@@ -208,7 +209,13 @@ export function DashboardPage() {
       )}
 
       {/* Stat Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div
+        className={
+          isAdmin
+            ? 'grid gap-4 sm:grid-cols-2 lg:grid-cols-5'
+            : 'grid gap-4 sm:grid-cols-3'
+        }
+      >
         <Card>
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardDescription className="text-xs font-medium">Today&apos;s Hours</CardDescription>
@@ -253,35 +260,39 @@ export function DashboardPage() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardDescription className="text-xs font-medium">Total Team Hours</CardDescription>
-            <Activity className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold tabular-nums">
-              {formatDurationHuman(liveTeamMonthSeconds)}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {formatDurationHuman(teamSummary?.team_week_seconds ?? 0)} this week
-            </p>
-          </CardContent>
-        </Card>
+        {isAdmin && (
+          <>
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between pb-2">
+                <CardDescription className="text-xs font-medium">Total Team Hours</CardDescription>
+                <Activity className="h-4 w-4 text-muted-foreground" />
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold tabular-nums">
+                  {formatDurationHuman(liveTeamMonthSeconds)}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {formatDurationHuman(teamSummary?.team_week_seconds ?? 0)} this week
+                </p>
+              </CardContent>
+            </Card>
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardDescription className="text-xs font-medium">Active Team Members</CardDescription>
-            <Users className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <p className="text-2xl font-semibold tabular-nums">
-              {teamSummary?.active_members_count ?? 0}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {teamSummary?.running_timers_count ?? 0} tracking live now
-            </p>
-          </CardContent>
-        </Card>
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between pb-2">
+                <CardDescription className="text-xs font-medium">Active Team Members</CardDescription>
+                <Users className="h-4 w-4 text-muted-foreground" />
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold tabular-nums">
+                  {teamSummary?.active_members_count ?? 0}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {teamSummary?.running_timers_count ?? 0} tracking live now
+                </p>
+              </CardContent>
+            </Card>
+          </>
+        )}
       </div>
 
       {/* Charts */}

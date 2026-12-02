@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CalendarPlus,
   Clock,
@@ -12,12 +12,11 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { useTimer } from '@/contexts/TimerContext';
 import { useToast } from '@/components/ui/toast';
+import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
 import {
-  createManualTimeEntry,
   deleteTimeEntry,
   fetchProjectsBundle,
   fetchTimeEntries,
-  updateTimeEntry,
 } from '@/services/api';
 import {
   computeEffectiveSeconds,
@@ -25,22 +24,11 @@ import {
   formatDurationHuman,
   formatISTDate,
   formatISTTime,
-  getISTDateString,
-  utcIsoToISTTimeInput,
 } from '@/lib/timezone';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import {
   Select,
   SelectContent,
@@ -76,25 +64,9 @@ export function TimeTrackerPage() {
   const [selectedTaskId, setSelectedTaskId] = useState<string>(NONE_TASK_VALUE);
   const [description, setDescription] = useState<string>('');
 
-  // Manual entry dialog
-  const [manualOpen, setManualOpen] = useState(false);
-  const [manualProjectId, setManualProjectId] = useState('');
-  const [manualTaskId, setManualTaskId] = useState(NONE_TASK_VALUE);
-  const [manualDate, setManualDate] = useState(getISTDateString());
-  const [manualStartTime, setManualStartTime] = useState('09:30');
-  const [manualEndTime, setManualEndTime] = useState('11:00');
-  const [manualDescription, setManualDescription] = useState('');
-  const [manualSaving, setManualSaving] = useState(false);
-
-  // Edit entry dialog
+  // Manual / edit entry dialog
+  const [entryDialogOpen, setEntryDialogOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
-  const [editProjectId, setEditProjectId] = useState('');
-  const [editTaskId, setEditTaskId] = useState(NONE_TASK_VALUE);
-  const [editDate, setEditDate] = useState('');
-  const [editStartTime, setEditStartTime] = useState('');
-  const [editEndTime, setEditEndTime] = useState('');
-  const [editDescription, setEditDescription] = useState('');
-  const [editSaving, setEditSaving] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!user) return;
@@ -111,7 +83,6 @@ export function TimeTrackerPage() {
 
       if (activeProjects.length > 0) {
         setSelectedProjectId((prev) => prev || activeProjects[0].id);
-        setManualProjectId((prev) => prev || activeProjects[0].id);
       }
     } catch (err) {
       toast({
@@ -140,16 +111,6 @@ export function TimeTrackerPage() {
   const availableTasksForActive = useMemo(
     () => tasks.filter((t) => t.project_id === selectedProjectId),
     [selectedProjectId, tasks],
-  );
-
-  const availableTasksForManual = useMemo(
-    () => tasks.filter((t) => t.project_id === manualProjectId),
-    [manualProjectId, tasks],
-  );
-
-  const availableTasksForEdit = useMemo(
-    () => tasks.filter((t) => t.project_id === editProjectId),
-    [editProjectId, tasks],
   );
 
   const handleStart = async () => {
@@ -234,71 +195,9 @@ export function TimeTrackerPage() {
     }
   };
 
-  const handleManualSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !manualProjectId) return;
-    setManualSaving(true);
-    try {
-      await createManualTimeEntry({
-        user_id: user.id,
-        project_id: manualProjectId,
-        task_id: manualTaskId === NONE_TASK_VALUE ? null : manualTaskId,
-        description: manualDescription,
-        work_date: manualDate,
-        start_time: manualStartTime,
-        end_time: manualEndTime,
-      });
-      setManualOpen(false);
-      setManualDescription('');
-      setManualTaskId(NONE_TASK_VALUE);
-      toast({ title: 'Manual time entry added', variant: 'success' });
-      await loadData();
-    } catch (err) {
-      toast({
-        title: 'Could not add entry',
-        description: err instanceof Error ? err.message : 'Invalid entry details',
-        variant: 'error',
-      });
-    } finally {
-      setManualSaving(false);
-    }
-  };
-
   const openEditModal = (entry: TimeEntryWithRelations) => {
     setEditingEntry(entry);
-    setEditProjectId(entry.project_id);
-    setEditTaskId(entry.task_id ?? NONE_TASK_VALUE);
-    setEditDate(entry.work_date);
-    setEditStartTime(utcIsoToISTTimeInput(entry.started_at) || '09:30');
-    setEditEndTime(utcIsoToISTTimeInput(entry.ended_at) || '10:30');
-    setEditDescription(entry.description || '');
-  };
-
-  const handleEditSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingEntry) return;
-    setEditSaving(true);
-    try {
-      await updateTimeEntry(editingEntry.id, {
-        project_id: editProjectId,
-        task_id: editTaskId === NONE_TASK_VALUE ? null : editTaskId,
-        description: editDescription,
-        work_date: editDate,
-        start_time: editStartTime,
-        end_time: editEndTime,
-      });
-      setEditingEntry(null);
-      toast({ title: 'Time entry updated', variant: 'success' });
-      await loadData();
-    } catch (err) {
-      toast({
-        title: 'Update failed',
-        description: err instanceof Error ? err.message : 'Unexpected error',
-        variant: 'error',
-      });
-    } finally {
-      setEditSaving(false);
-    }
+    setEntryDialogOpen(true);
   };
 
   const handleDelete = async (entryId: string) => {
@@ -342,7 +241,10 @@ export function TimeTrackerPage() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => setManualOpen(true)}
+          onClick={() => {
+            setEditingEntry(null);
+            setEntryDialogOpen(true);
+          }}
           disabled={projects.length === 0}
         >
           <CalendarPlus className="h-4 w-4" />
@@ -596,214 +498,18 @@ export function TimeTrackerPage() {
         )}
       </div>
 
-      {/* Add Manual Entry Modal */}
-      <Dialog open={manualOpen} onOpenChange={setManualOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Add Manual Time Entry</DialogTitle>
-            <DialogDescription>
-              Log completed work with exact IST start and end times.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleManualSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label>Project</Label>
-              <Select
-                value={manualProjectId}
-                onValueChange={(val) => {
-                  setManualProjectId(val);
-                  setManualTaskId(NONE_TASK_VALUE);
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select project" />
-                </SelectTrigger>
-                <SelectContent>
-                  {projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>Task (Optional)</Label>
-              <Select value={manualTaskId} onValueChange={setManualTaskId}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Select task" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE_TASK_VALUE}>No specific task</SelectItem>
-                  {availableTasksForManual.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>
-                      {t.title}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="manualDate">Work Date (IST)</Label>
-                <Input
-                  id="manualDate"
-                  type="date"
-                  required
-                  value={manualDate}
-                  onChange={(e) => setManualDate(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="manualStart">Start Time</Label>
-                <Input
-                  id="manualStart"
-                  type="time"
-                  required
-                  value={manualStartTime}
-                  onChange={(e) => setManualStartTime(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="manualEnd">End Time</Label>
-                <Input
-                  id="manualEnd"
-                  type="time"
-                  required
-                  value={manualEndTime}
-                  onChange={(e) => setManualEndTime(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="manualDesc">Work Description</Label>
-              <Input
-                id="manualDesc"
-                placeholder="Implemented API endpoints and unit tests"
-                value={manualDescription}
-                onChange={(e) => setManualDescription(e.target.value)}
-              />
-            </div>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setManualOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={manualSaving || !manualProjectId}>
-                {manualSaving && <Loader2 className="h-4 w-4 animate-spin" />}
-                Save Entry
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* Edit Time Entry Modal */}
-      <Dialog open={Boolean(editingEntry)} onOpenChange={(open) => !open && setEditingEntry(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Edit Time Entry</DialogTitle>
-            <DialogDescription>
-              Update project, task, description, or IST start/end times.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleEditSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label>Project</Label>
-              <Select
-                value={editProjectId}
-                onValueChange={(val) => {
-                  setEditProjectId(val);
-                  setEditTaskId(NONE_TASK_VALUE);
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Select project" />
-                </SelectTrigger>
-                <SelectContent>
-                  {projects.map((p) => (
-                    <SelectItem key={p.id} value={p.id}>
-                      {p.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label>Task (Optional)</Label>
-              <Select value={editTaskId} onValueChange={setEditTaskId}>
-                <SelectTrigger>
-                  <SelectValue placeholder="Select task" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE_TASK_VALUE}>No specific task</SelectItem>
-                  {availableTasksForEdit.map((t) => (
-                    <SelectItem key={t.id} value={t.id}>
-                      {t.title}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="editDate">Work Date (IST)</Label>
-                <Input
-                  id="editDate"
-                  type="date"
-                  required
-                  value={editDate}
-                  onChange={(e) => setEditDate(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="editStart">Start Time</Label>
-                <Input
-                  id="editStart"
-                  type="time"
-                  required
-                  value={editStartTime}
-                  onChange={(e) => setEditStartTime(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="editEnd">End Time</Label>
-                <Input
-                  id="editEnd"
-                  type="time"
-                  required
-                  value={editEndTime}
-                  onChange={(e) => setEditEndTime(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="editDesc">Work Description</Label>
-              <Input
-                id="editDesc"
-                value={editDescription}
-                onChange={(e) => setEditDescription(e.target.value)}
-              />
-            </div>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditingEntry(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={editSaving}>
-                {editSaving && <Loader2 className="h-4 w-4 animate-spin" />}
-                Save Changes
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <TimeEntryFormDialog
+        open={entryDialogOpen}
+        onOpenChange={(open) => {
+          setEntryDialogOpen(open);
+          if (!open) setEditingEntry(null);
+        }}
+        projects={projects}
+        tasks={tasks}
+        targetUserId={user?.id || ''}
+        editingEntry={editingEntry}
+        onSaved={loadData}
+      />
     </div>
   );
 }

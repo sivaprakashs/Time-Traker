@@ -1,18 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  CalendarPlus,
   Copy,
+  Edit2,
   Eye,
   Loader2,
   MailPlus,
   Shield,
+  Trash2,
   UserCheck,
   UserX,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/ui/toast';
+import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
 import {
+  deleteTimeEntry,
   fetchInvitations,
+  fetchProjectsBundle,
   fetchTeamProfiles,
   fetchTimeEntries,
   inviteTeamMember,
@@ -62,6 +68,8 @@ import type {
   AccountStatus,
   Invitation,
   Profile,
+  Project,
+  Task,
   TimeEntryWithRelations,
   UserRole,
 } from '@/types/database';
@@ -73,6 +81,8 @@ export function TeamPage() {
   const [members, setMembers] = useState<Profile[]>([]);
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Invite modal state
@@ -85,9 +95,11 @@ export function TeamPage() {
   const [inviting, setInviting] = useState(false);
   const [lastInviteLink, setLastInviteLink] = useState<string | null>(null);
 
-  // Inspect individual member hours modal
+  // Inspect & manage individual member time entries
   const [selectedMember, setSelectedMember] = useState<Profile | null>(null);
   const [memberPeriod, setMemberPeriod] = useState<'daily' | 'weekly' | 'monthly'>('daily');
+  const [entryDialogOpen, setEntryDialogOpen] = useState(false);
+  const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
 
   // Edit member account modal
   const [editingMember, setEditingMember] = useState<Profile | null>(null);
@@ -107,7 +119,7 @@ export function TeamPage() {
     try {
       const fetchStart =
         weekBounds.start < monthBounds.start ? weekBounds.start : monthBounds.start;
-      const [profilesData, invitesData, entriesData] = await Promise.all([
+      const [profilesData, invitesData, entriesData, bundle] = await Promise.all([
         fetchTeamProfiles(),
         fetchInvitations(),
         fetchTimeEntries({
@@ -115,10 +127,13 @@ export function TeamPage() {
           endDate: monthBounds.end > weekBounds.end ? monthBounds.end : weekBounds.end,
           includeActive: true,
         }),
+        fetchProjectsBundle(),
       ]);
       setMembers(profilesData);
       setInvitations(invitesData);
       setEntries(entriesData);
+      setProjects(bundle.projects);
+      setTasks(bundle.tasks);
     } catch (err) {
       toast({
         title: 'Failed to load team data',
@@ -188,6 +203,7 @@ export function TeamPage() {
       });
       setInviteEmail('');
       setInviteName('');
+      setInviteRole('employee');
       setInviteDept('');
       setInviteTitle('');
       await loadData();
@@ -298,6 +314,21 @@ export function TeamPage() {
     [nowMs, selectedMemberEntries],
   );
 
+  const handleDeleteEntry = async (entryId: string) => {
+    if (!window.confirm('Delete this time entry permanently?')) return;
+    try {
+      await deleteTimeEntry(entryId);
+      toast({ title: 'Time entry deleted' });
+      await loadData();
+    } catch (err) {
+      toast({
+        title: 'Delete failed',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    }
+  };
+
   const pendingInvitations = invitations.filter((inv) => inv.status === 'pending');
 
   return (
@@ -314,6 +345,7 @@ export function TeamPage() {
           size="sm"
           onClick={() => {
             setLastInviteLink(null);
+            setInviteRole('employee');
             setInviteOpen(true);
           }}
         >
@@ -637,10 +669,24 @@ export function TeamPage() {
                 <TabsTrigger value="weekly">Weekly</TabsTrigger>
                 <TabsTrigger value="monthly">Monthly</TabsTrigger>
               </TabsList>
-              <span className="font-mono text-sm font-semibold tabular-nums">
-                Total: {formatDurationHuman(selectedMemberTotalSeconds)} (
-                {formatDurationHMS(selectedMemberTotalSeconds)})
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="font-mono text-sm font-semibold tabular-nums">
+                  Total: {formatDurationHuman(selectedMemberTotalSeconds)} (
+                  {formatDurationHMS(selectedMemberTotalSeconds)})
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={projects.filter((p) => p.status === 'active').length === 0}
+                  onClick={() => {
+                    setEditingEntry(null);
+                    setEntryDialogOpen(true);
+                  }}
+                >
+                  <CalendarPlus className="h-3.5 w-3.5" />
+                  Add Entry
+                </Button>
+              </div>
             </div>
 
             <TabsContent value={memberPeriod} className="mt-3">
@@ -658,6 +704,7 @@ export function TeamPage() {
                         <TableHead>Description</TableHead>
                         <TableHead>IST Time</TableHead>
                         <TableHead className="text-right">Duration</TableHead>
+                        <TableHead className="text-right">Actions</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -677,6 +724,36 @@ export function TeamPage() {
                           </TableCell>
                           <TableCell className="text-right font-mono text-xs tabular-nums">
                             {formatDurationHMS(computeEffectiveSeconds(entry, nowMs))}
+                          </TableCell>
+                          <TableCell className="text-right whitespace-nowrap">
+                            {entry.status === 'completed' ? (
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  title="Edit entry"
+                                  onClick={() => {
+                                    setEditingEntry(entry);
+                                    setEntryDialogOpen(true);
+                                  }}
+                                >
+                                  <Edit2 className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  title="Delete entry"
+                                  className="text-destructive hover:text-destructive"
+                                  onClick={() => void handleDeleteEntry(entry.id)}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            ) : (
+                              <Badge variant="secondary" className="text-[10px] capitalize">
+                                {entry.status}
+                              </Badge>
+                            )}
                           </TableCell>
                         </TableRow>
                       ))}
@@ -770,6 +847,22 @@ export function TeamPage() {
           </form>
         </DialogContent>
       </Dialog>
+
+      {selectedMember && (
+        <TimeEntryFormDialog
+          open={entryDialogOpen}
+          onOpenChange={(open) => {
+            setEntryDialogOpen(open);
+            if (!open) setEditingEntry(null);
+          }}
+          projects={projects}
+          tasks={tasks}
+          targetUserId={selectedMember.id}
+          targetUserLabel={selectedMember.full_name || selectedMember.email}
+          editingEntry={editingEntry}
+          onSaved={loadData}
+        />
+      )}
     </div>
   );
 }
