@@ -1,5 +1,5 @@
 -- ============================================================================
--- Mexro Technologies - Team Time Tracking Schema
+-- Tymvex - Team Time Tracking Schema
 -- Default Timezone: Asia/Kolkata
 -- ============================================================================
 
