@@ -337,7 +337,7 @@ export function TeamPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Team Management</h1>
           <p className="text-sm text-muted-foreground">
-            Invite Mexro Technologies team members, inspect daily/weekly/monthly hours, and manage accounts.
+            Invite team members, inspect daily/weekly/monthly hours, and manage accounts.
           </p>
         </div>
 
@@ -545,7 +545,7 @@ export function TeamPage() {
           <DialogHeader>
             <DialogTitle>Invite Team Member</DialogTitle>
             <DialogDescription>
-              Create a role-assigned invitation for a new Mexro Technologies team member.
+              Create a role-assigned invitation for a new Tymvex team member.
             </DialogDescription>
           </DialogHeader>
 
@@ -576,7 +576,7 @@ export function TeamPage() {
                   id="invEmail"
                   type="email"
                   required
-                  placeholder="member@mexrotechnologies.com"
+                  placeholder="member@company.com"
                   value={inviteEmail}
                   onChange={(e) => setInviteEmail(e.target.value)}
                 />

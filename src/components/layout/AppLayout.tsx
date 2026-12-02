@@ -20,6 +20,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useTimer } from '@/contexts/TimerContext';
 import { useToast } from '@/components/ui/toast';
+import { BrandLogo } from '@/components/brand/BrandLogo';
 import { formatDurationHMS } from '@/lib/timezone';
 import { cn, getInitials } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
@@ -94,15 +95,7 @@ export function AppLayout() {
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col">
       <div className="flex h-14 items-center justify-between border-b border-sidebar-border px-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <Clock className="h-4 w-4" />
-          </div>
-          <div className="leading-tight">
-            <p className="text-sm font-semibold tracking-tight">Mexro</p>
-            <p className="text-[11px] text-muted-foreground">Time Tracker</p>
-          </div>
-        </div>
+        <BrandLogo size="sm" showWordmark subtitle="Work & Time Sync" />
         <button
           type="button"
           className="rounded-md p-1 text-muted-foreground hover:bg-accent lg:hidden cursor-pointer"
@@ -141,7 +134,7 @@ export function AppLayout() {
       <div className="border-t border-sidebar-border p-3">
         <div className="rounded-md bg-muted/60 px-3 py-2 text-[11px] text-muted-foreground">
           <p className="font-medium text-foreground">Timezone: Asia/Kolkata (IST)</p>
-          <p className="mt-0.5">Server-synced timestamp tracking</p>
+          <p className="mt-0.5">Track Time. Manage Work. Stay in Sync.</p>
         </div>
       </div>
     </div>
@@ -181,7 +174,7 @@ export function AppLayout() {
               <Menu className="h-4 w-4" />
             </Button>
             <span className="hidden text-xs font-medium text-muted-foreground sm:inline-block">
-              Mexro Technologies Workspace
+              Tymvex Workspace
             </span>
           </div>
 

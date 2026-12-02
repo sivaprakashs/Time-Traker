@@ -410,7 +410,7 @@ export function DashboardPage() {
             <CardTitle className="text-sm font-semibold">Recent Work Activities</CardTitle>
             <CardDescription className="text-xs">
               {isAdmin
-                ? 'Latest time entries recorded across Mexro Technologies'
+                ? 'Latest time entries recorded across the team'
                 : 'Your latest recorded work sessions'}
             </CardDescription>
           </div>

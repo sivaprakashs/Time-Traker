@@ -177,7 +177,7 @@ export function SettingsPage() {
         <CardHeader>
           <CardTitle className="text-sm font-semibold">Change Password</CardTitle>
           <CardDescription className="text-xs">
-            Update the password for your Mexro Technologies account.
+            Update the password for your Tymvex account.
           </CardDescription>
         </CardHeader>
         <CardContent>

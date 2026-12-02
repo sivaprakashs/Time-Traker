@@ -1,0 +1,17 @@
+{
+  "name": "Tymvex",
+  "short_name": "Tymvex",
+  "description": "Track Time. Manage Work. Stay in Sync.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    {
+      "src": "/tymvex-logo.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

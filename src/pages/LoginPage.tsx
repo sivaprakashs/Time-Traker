@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { Clock, Loader2, MailCheck } from 'lucide-react';
+import { Loader2, MailCheck } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
+import { BrandLogo } from '@/components/brand/BrandLogo';
 import { SetupRequired } from '@/components/auth/SetupRequired';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -57,21 +58,15 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
-      <div className="mb-6 flex items-center gap-2.5">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-          <Clock className="h-5 w-5" />
-        </div>
-        <div>
-          <p className="text-sm font-semibold leading-none tracking-tight">Mexro Time Tracker</p>
-          <p className="mt-1 text-xs text-muted-foreground">Mexro Technologies</p>
-        </div>
+      <div className="mb-6">
+        <BrandLogo size="lg" showWordmark showTagline />
       </div>
 
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle className="text-lg">Sign in to your workspace</CardTitle>
           <CardDescription>
-            Enter your Mexro Technologies email and password to continue.
+            Enter your email and password to continue to Tymvex.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -105,7 +100,7 @@ export function LoginPage() {
                 type="email"
                 required
                 autoComplete="email"
-                placeholder="name@mexrotechnologies.com"
+                placeholder="name@company.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
               />

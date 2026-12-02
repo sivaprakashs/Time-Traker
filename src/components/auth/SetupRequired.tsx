@@ -1,4 +1,5 @@
 import { Database, FileCode2, KeyRound, Terminal } from 'lucide-react';
+import { BrandLogo } from '@/components/brand/BrandLogo';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 export function SetupRequired() {
@@ -7,11 +8,9 @@ export function SetupRequired() {
       <Card className="w-full max-w-2xl">
         <CardHeader className="border-b border-border pb-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary text-primary-foreground font-semibold">
-              M
-            </div>
+            <BrandLogo size="md" />
             <div>
-              <CardTitle className="text-lg">Mexro Time Tracker — Supabase Setup Required</CardTitle>
+              <CardTitle className="text-lg">Tymvex — Supabase Setup Required</CardTitle>
               <CardDescription>
                 Connect your Supabase project to enable authentication, RLS security, and live time tracking.
               </CardDescription>

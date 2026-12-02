@@ -2,6 +2,7 @@ import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { Loader2, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
+import { BrandLogo } from '@/components/brand/BrandLogo';
 import { SetupRequired } from '@/components/auth/SetupRequired';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -31,8 +32,9 @@ export function ProtectedRoute({ children, requireAdmin = false }: ProtectedRout
 
   if (loading || (user && profileLoading && !profile)) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
-        <div className="flex items-center gap-2.5 text-sm text-muted-foreground">
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-background">
+        <BrandLogo size="lg" showWordmark showTagline />
+        <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin text-primary" />
           <span>Loading workspace...</span>
         </div>
@@ -84,7 +86,7 @@ export function ProtectedRoute({ children, requireAdmin = false }: ProtectedRout
               <CardTitle>Account Deactivated</CardTitle>
             </div>
             <CardDescription>
-              Your Mexro Technologies workspace account has been deactivated by an administrator.
+              Your Tymvex workspace account has been deactivated by an administrator.
             </CardDescription>
           </CardHeader>
           <CardContent>

@@ -780,7 +780,7 @@ export function ProjectsPage() {
                 <Input
                   id="projName"
                   required
-                  placeholder="Mexro Core Platform"
+                  placeholder="Tymvex Core Platform"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                 />
@@ -789,7 +789,7 @@ export function ProjectsPage() {
                 <Label htmlFor="projCode">Code</Label>
                 <Input
                   id="projCode"
-                  placeholder="MX-CORE"
+                  placeholder="TV-CORE"
                   value={newCode}
                   onChange={(e) => setNewCode(e.target.value)}
                 />

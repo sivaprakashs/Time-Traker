@@ -1,14 +1,16 @@
-# Mexro Time Tracker — Mexro Technologies
+# Tymvex
 
-A production-ready **Team Time Tracking Web Application** built with React, TypeScript, Vite, Tailwind CSS, shadcn/ui components, Recharts, and Supabase (PostgreSQL + Auth + Row Level Security).
+**Track Time. Manage Work. Stay in Sync.**
+
+A modern **Team Time Tracking & Productivity Web Application** built with React, TypeScript, Vite, Tailwind CSS, shadcn/ui components, Recharts, and Supabase (PostgreSQL + Auth + Row Level Security).
 
 ## Features
 
-- **Authentication & Roles**: Email/password sign-in, email verification, forgot/reset password, Admin & Employee roles, and Admin team member invitations.
-- **Dashboard**: Real-time today, weekly, and monthly working hours (in `Asia/Kolkata` IST), total team hours, active team members, recent work activities, and weekly/monthly Recharts analytics.
+- **Authentication & Roles**: Email/password sign-in, email verification, forgot/reset password, invite-based onboarding, and Admin & Employee roles.
+- **Dashboard**: Real-time today, weekly, and monthly working hours (in `Asia/Kolkata` IST), personal & Admin-only team summaries, recent work activities, and weekly/monthly Recharts analytics.
 - **Accurate Time Tracking**: Start, pause, resume, and stop timers with server-authoritative PostgreSQL timestamps (`start_timer`, `pause_timer`, `resume_timer`, `stop_timer`). Strictly enforces one active timer per employee and stays accurate across page refreshes and tab switches. Includes manual time entry, editing, and deletion.
 - **Projects & Tasks**: Create and archive projects, manage tasks (`todo`, `in_progress`, `done`), assign team members, and view project-wise hour reports.
-- **Team Management (Admin)**: Invite employees, inspect individual daily/weekly/monthly records, manage roles (`admin`/`employee`), and activate/deactivate accounts.
+- **Team Management (Admin)**: Invite employees via email or invite link, inspect individual daily/weekly/monthly records, manage employee time entries, manage roles (`admin`/`employee`), and activate/deactivate accounts.
 - **Timesheet & Reports**: Daily, weekly, monthly, and custom date-range views with project and employee filtering, Recharts visualizations, and CSV / multi-sheet Excel (`.xlsx`) export.
 - **Security**: Row Level Security (RLS) isolates employee records while granting Admins team-wide visibility.
 
@@ -31,7 +33,7 @@ cp .env.example .env
 ```env
 VITE_SUPABASE_URL=https://your-project-ref.supabase.co
 VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
-VITE_APP_NAME=Mexro Time Tracker
+VITE_APP_NAME=Tymvex
 VITE_DEFAULT_TIMEZONE=Asia/Kolkata
 ```
 
@@ -51,7 +53,7 @@ This creates:
 ### 4. Deploy Invite Edge Function (Optional, for Automated Invite Emails)
 
 ```bash
-supabase functions deploy invite-member
+npx supabase functions deploy invite-member
 ```
 
 If the Edge Function is not deployed yet, inviting a team member in **Team Management** still creates an invitation record in Supabase and gives you a copyable `/signup?invite=...` link.
