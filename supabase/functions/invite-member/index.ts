@@ -1,3 +1,4 @@
+
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
@@ -24,7 +25,9 @@ Deno.serve(async (req) => {
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
 
     if (!supabaseUrl || !serviceRoleKey) {
-      return new Response(JSON.stringify({ error: 'Server environment is not configured.' }), {
+      return new Response(JSON.stringify({
+        error: 'Server environment is not configured.',
+      }), {
         status: 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -32,15 +35,21 @@ Deno.serve(async (req) => {
 
     const authHeader = req.headers.get('Authorization');
     const jwt = authHeader?.replace(/^Bearer\s+/i, '').trim();
+
     if (!jwt) {
-      return new Response(JSON.stringify({ error: 'Missing Authorization bearer token.' }), {
+      return new Response(JSON.stringify({
+        error: 'Missing Authorization bearer token.',
+      }), {
         status: 401,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
     const adminClient = createClient(supabaseUrl, serviceRoleKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
+      auth: {
+        autoRefreshToken: false,
+        persistSession: false,
+      },
     });
 
     const {
@@ -49,20 +58,30 @@ Deno.serve(async (req) => {
     } = await adminClient.auth.getUser(jwt);
 
     if (callerError || !caller) {
-      return new Response(JSON.stringify({ error: 'Unauthorized.' }), {
+      return new Response(JSON.stringify({
+        error: 'Unauthorized.',
+      }), {
         status: 401,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
-    const { data: callerProfile } = await adminClient
+    // Verify the caller is an active administrator.
+    const { data: callerProfile, error: profileError } = await adminClient
       .from('profiles')
       .select('role, status')
       .eq('id', caller.id)
       .single();
 
-    if (!callerProfile || callerProfile.role !== 'admin' || callerProfile.status !== 'active') {
-      return new Response(JSON.stringify({ error: 'Only active admins can invite team members.' }), {
+    if (
+      profileError ||
+      !callerProfile ||
+      callerProfile.role !== 'admin' ||
+      callerProfile.status !== 'active'
+    ) {
+      return new Response(JSON.stringify({
+        error: 'Only active admins can invite team members.',
+      }), {
         status: 403,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
@@ -73,19 +92,31 @@ Deno.serve(async (req) => {
     const role = body.role === 'admin' ? 'admin' : 'employee';
 
     if (!email || !email.includes('@')) {
-      return new Response(JSON.stringify({ error: 'A valid email address is required.' }), {
+      return new Response(JSON.stringify({
+        error: 'A valid email address is required.',
+      }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
-    // Revoke any stale pending invite for this email
-    await adminClient
+    // Revoke any previous pending invitation for this email.
+    const { error: revokeError } = await adminClient
       .from('invitations')
       .update({ status: 'revoked' })
       .ilike('email', email)
       .eq('status', 'pending');
 
+    if (revokeError) {
+      return new Response(JSON.stringify({
+        error: 'Could not update the previous invitation.',
+      }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    // Create the new invitation record.
     const { data: invitation, error: inviteInsertError } = await adminClient
       .from('invitations')
       .insert({
@@ -101,51 +132,50 @@ Deno.serve(async (req) => {
       .single();
 
     if (inviteInsertError) {
-      return new Response(JSON.stringify({ error: inviteInsertError.message }), {
+      return new Response(JSON.stringify({
+        error: 'Could not create the invitation.',
+      }), {
         status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
 
-    const { data: invitedAuth, error: authInviteError } = await adminClient.auth.admin.inviteUserByEmail(
-      email,
-      {
+    // Send the invitation email.
+    const { data: invitedAuth, error: authInviteError } =
+      await adminClient.auth.admin.inviteUserByEmail(email, {
         data: {
           full_name: body.full_name?.trim() ?? '',
           role,
         },
         redirectTo: body.redirect_to,
-      },
-    );
+      });
 
     if (authInviteError) {
-      return new Response(
-        JSON.stringify({
-          invitation,
-          email_sent: false,
-          warning: authInviteError.message,
-        }),
-        {
-          status: 200,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        },
-      );
-    }
-
-    return new Response(
-      JSON.stringify({
+      return new Response(JSON.stringify({
         invitation,
-        email_sent: true,
-        user_id: invitedAuth.user?.id ?? null,
-      }),
-      {
+        email_sent: false,
+        warning: authInviteError.message,
+      }), {
         status: 200,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      },
-    );
+      });
+    }
+
+    return new Response(JSON.stringify({
+      invitation,
+      email_sent: true,
+      user_id: invitedAuth.user?.id ?? null,
+    }), {
+      status: 200,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected error';
-    return new Response(JSON.stringify({ error: message }), {
+
+    return new Response(JSON.stringify({
+      error: message,
+    }), {
       status: 500,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
