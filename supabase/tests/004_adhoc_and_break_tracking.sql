@@ -613,6 +613,17 @@ BEGIN
   SELECT * INTO v_resumed FROM public.stop_timer(v_legacy_paused, 'Legacy paused finished');
   RESET ROLE;
   PERFORM pg_temp.assert_true(v_resumed.status = 'completed', 'A32_legacy_timer_stops_cleanly_after_resume');
+
+  -- Keep completed historical fixture inside 2026-10-07 so now()-based stop_timer
+  -- does not turn it into a multi-month span overlapping 2026-10-09..2026-10-11 in Block 6.
+  UPDATE public.break_sessions
+  SET started_at = '2026-10-07 09:30:00+05:30'::timestamptz,
+      ended_at = '2026-10-07 09:30:01+05:30'::timestamptz
+  WHERE time_entry_id = v_legacy_paused;
+
+  UPDATE public.time_entries
+  SET ended_at = '2026-10-07 10:00:00+05:30'::timestamptz
+  WHERE id = v_legacy_paused;
 END;
 $$;
 
