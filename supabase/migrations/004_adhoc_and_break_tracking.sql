@@ -2364,13 +2364,17 @@ BEGIN
   v_window_start := (p_start_date::timestamp AT TIME ZONE v_tz);
   v_window_end := ((p_end_date + 1)::timestamp AT TIME ZONE v_tz);
 
-  WITH calendar_days AS (
+  WITH date_series AS (
+    SELECT (p_start_date + gs.day_offset)::date AS cal_date
+    FROM generate_series(0, (p_end_date - p_start_date)) AS gs(day_offset)
+  ),
+  calendar_days AS (
     SELECT
-      d::date AS cal_date,
-      (d::timestamp AT TIME ZONE v_tz) AS day_start,
-      ((d + 1)::timestamp AT TIME ZONE v_tz) AS day_end,
-      (EXTRACT(ISODOW FROM d)::smallint = ANY(v_work_days)) AS is_scheduled_workday
-    FROM generate_series(p_start_date, p_end_date, interval '1 day') AS d
+      ds.cal_date,
+      (ds.cal_date::timestamp AT TIME ZONE v_tz) AS day_start,
+      ((ds.cal_date + 1)::timestamp AT TIME ZONE v_tz) AS day_end,
+      (EXTRACT(ISODOW FROM ds.cal_date)::smallint = ANY(v_work_days)) AS is_scheduled_workday
+    FROM date_series ds
   ),
   overlapping_entries AS (
     SELECT
