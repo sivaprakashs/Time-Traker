@@ -8,6 +8,25 @@ export type TaskStatus = 'todo' | 'in_progress' | 'done';
 export type TimeEntryStatus = 'running' | 'paused' | 'completed';
 export type TimeEntryType = 'timer' | 'manual';
 export type TimeEntryLockStatus = 'unlocked' | 'locked' | 'approved';
+export type BreakCategory = 'lunch' | 'tea_coffee' | 'personal' | 'meeting' | 'other';
+
+export interface BreakSession {
+  id: string;
+  company_id: string;
+  time_entry_id: string;
+  user_id: string;
+  category: BreakCategory;
+  notes: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number;
+  deleted_at: string | null;
+  deleted_by: string | null;
+  deleted_with_parent: boolean;
+  delete_batch_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface Profile {
   id: string;
@@ -148,6 +167,8 @@ export interface TimeEntry {
   ended_at: string | null;
   accumulated_seconds: number;
   duration_seconds: number;
+  break_seconds?: number;
+  delete_batch_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -155,6 +176,7 @@ export interface TimeEntry {
 export interface TimeEntryWithRelations extends TimeEntry {
   project?: Pick<Project, 'id' | 'name' | 'code' | 'color'> | null;
   task?: Pick<Task, 'id' | 'title' | 'status'> | null;
+  break_sessions?: BreakSession[];
   profile?: {
     id: string;
     full_name: string;
@@ -168,8 +190,11 @@ export interface TeamDashboardSummary {
   today_ist: string;
   active_members_count: number;
   running_timers_count: number;
+  on_break_count?: number;
   team_today_seconds: number;
   team_week_seconds: number;
   team_month_seconds: number;
   team_total_seconds: number;
+  team_today_break_seconds?: number;
+  company_daily_target_minutes?: number | null;
 }

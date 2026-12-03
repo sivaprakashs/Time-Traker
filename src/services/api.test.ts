@@ -1,22 +1,35 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockSelect = vi.fn();
+const mockFrom = vi.fn();
 const mockRpc = vi.fn();
 
 vi.mock('@/lib/supabase', () => ({
   requireSupabase: () => ({
-    from: () => ({
-      select: mockSelect,
-    }),
+    from: (table: string) => {
+      mockFrom(table);
+      return {
+        select: mockSelect,
+      };
+    },
     rpc: mockRpc,
   }),
 }));
 
-import { TIME_ENTRY_SELECT, fetchTimeEntries, updateTimeEntry } from '@/services/api';
+import {
+  TIME_ENTRY_SELECT,
+  endBreakSession,
+  fetchActiveBreakSession,
+  fetchBreakSessionsForEntry,
+  fetchTimeEntries,
+  startBreakSession,
+  updateTimeEntry,
+} from '@/services/api';
 
 describe('time_entries PostgREST profile relationship embedding', () => {
   beforeEach(() => {
     mockSelect.mockReset();
+    mockFrom.mockReset();
     mockRpc.mockReset();
   });
 
@@ -70,5 +83,67 @@ describe('time_entries PostgREST profile relationship embedding', () => {
 
     expect(result).toEqual(hydratedEntry);
     expect(mockSelect).toHaveBeenCalledWith(TIME_ENTRY_SELECT);
+  });
+
+  it('fetches break_sessions and hydrates time entries on start_break and end_break', async () => {
+    const activeBreak = {
+      id: '44444444-4444-4444-8444-444444444444',
+      time_entry_id: '33333333-3333-4333-8333-333333333333',
+      category: 'tea_coffee',
+      ended_at: null,
+    };
+    const activeBreakChain = {
+      eq: () => activeBreakChain,
+      is: () => activeBreakChain,
+      order: () => activeBreakChain,
+      limit: () => activeBreakChain,
+      maybeSingle: () => Promise.resolve({ data: activeBreak, error: null }),
+    };
+    mockSelect.mockReturnValueOnce(activeBreakChain);
+    const open = await fetchActiveBreakSession(activeBreak.time_entry_id);
+    expect(mockFrom).toHaveBeenCalledWith('break_sessions');
+    expect(open).toEqual(activeBreak);
+
+    const listChain = {
+      eq: () => listChain,
+      is: () => listChain,
+      order: () => Promise.resolve({ data: [activeBreak], error: null }),
+    };
+    mockSelect.mockReturnValueOnce(listChain);
+    const list = await fetchBreakSessionsForEntry(activeBreak.time_entry_id);
+    expect(list).toEqual([activeBreak]);
+
+    const pausedEntry = { id: activeBreak.time_entry_id, status: 'paused', break_seconds: 0 };
+    mockRpc.mockResolvedValueOnce({ data: { id: pausedEntry.id }, error: null });
+    mockSelect.mockReturnValueOnce({
+      eq: () => ({
+        single: () => Promise.resolve({ data: pausedEntry, error: null }),
+      }),
+    });
+    const started = await startBreakSession({
+      entryId: pausedEntry.id,
+      category: 'lunch',
+      notes: 'Lunch',
+    });
+    expect(mockRpc).toHaveBeenCalledWith('start_break', {
+      p_entry_id: pausedEntry.id,
+      p_category: 'lunch',
+      p_notes: 'Lunch',
+    });
+    expect(started).toEqual(pausedEntry);
+
+    const resumedEntry = { id: activeBreak.time_entry_id, status: 'running', break_seconds: 600 };
+    mockRpc.mockResolvedValueOnce({ data: { id: resumedEntry.id }, error: null });
+    mockSelect.mockReturnValueOnce({
+      eq: () => ({
+        single: () => Promise.resolve({ data: resumedEntry, error: null }),
+      }),
+    });
+    const ended = await endBreakSession({ entryId: resumedEntry.id, breakId: activeBreak.id });
+    expect(mockRpc).toHaveBeenCalledWith('end_break', {
+      p_entry_id: resumedEntry.id,
+      p_break_id: activeBreak.id,
+    });
+    expect(ended).toEqual(resumedEntry);
   });
 });

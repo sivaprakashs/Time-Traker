@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CalendarPlus,
   Clock,
+  Coffee,
   Edit2,
   Loader2,
-  Pause,
   Play,
   Square,
   Trash2,
@@ -13,6 +13,11 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useTimer } from '@/contexts/TimerContext';
 import { useToast } from '@/components/ui/toast';
 import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
+import {
+  BREAK_CATEGORY_OPTIONS,
+  STOP_BLOCKED_BY_BREAK_MESSAGE,
+  formatBreakCategoryLabel,
+} from '@/lib/breaks';
 import {
   deleteTimeEntry,
   fetchProjectsBundle,
@@ -36,7 +41,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import type { Project, Task, TimeEntryWithRelations } from '@/types/database';
+import type { BreakCategory, Project, Task, TimeEntryWithRelations } from '@/types/database';
 
 const NONE_TASK_VALUE = '__none__';
 
@@ -44,11 +49,15 @@ export function TimeTrackerPage() {
   const { user, activeCompanyId, getServerNowMs } = useAuth();
   const {
     activeTimer,
+    activeBreak,
+    entryBreaks,
+    isOnBreak,
     elapsedSeconds,
+    breakElapsedSeconds,
     mutating,
     startTimer,
-    pauseTimer,
-    resumeTimer,
+    startBreak,
+    endBreak,
     stopTimer,
     updateActiveDetails,
   } = useTimer();
@@ -63,6 +72,8 @@ export function TimeTrackerPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [selectedTaskId, setSelectedTaskId] = useState<string>(NONE_TASK_VALUE);
   const [description, setDescription] = useState<string>('');
+  const [breakCategory, setBreakCategory] = useState<BreakCategory>('tea_coffee');
+  const [breakNotes, setBreakNotes] = useState<string>('');
 
   // Manual / edit entry dialog
   const [entryDialogOpen, setEntryDialogOpen] = useState(false);
@@ -107,7 +118,7 @@ export function TimeTrackerPage() {
   // Sync live timer fields when activeTimer loads/changes (e.g., after page refresh)
   useEffect(() => {
     if (activeTimer) {
-      setSelectedProjectId(activeTimer.project_id);
+      setSelectedProjectId(activeTimer.project_id ?? '');
       setSelectedTaskId(activeTimer.task_id ?? NONE_TASK_VALUE);
       setDescription(activeTimer.description ?? '');
     }
@@ -143,19 +154,32 @@ export function TimeTrackerPage() {
     }
   };
 
-  const handlePauseResume = async () => {
+  const handleStartBreak = async () => {
     if (!activeTimer) return;
     try {
-      if (activeTimer.status === 'running') {
-        await pauseTimer();
-        toast({ title: 'Timer paused' });
-      } else {
-        await resumeTimer();
-        toast({ title: 'Timer resumed' });
-      }
+      await startBreak({ category: breakCategory, notes: breakNotes });
+      setBreakNotes('');
+      toast({
+        title: `${formatBreakCategoryLabel(breakCategory)} break started`,
+        description: 'Work timer is paused until you end your break.',
+      });
     } catch (err) {
       toast({
-        title: 'Timer update failed',
+        title: 'Could not start break',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    }
+  };
+
+  const handleEndBreak = async () => {
+    if (!activeTimer) return;
+    try {
+      await endBreak(activeBreak?.id ?? null);
+      toast({ title: 'Break ended — work timer resumed', variant: 'success' });
+    } catch (err) {
+      toast({
+        title: 'Could not end break',
         description: err instanceof Error ? err.message : 'Unexpected error',
         variant: 'error',
       });
@@ -164,6 +188,14 @@ export function TimeTrackerPage() {
 
   const handleStop = async () => {
     if (!activeTimer) return;
+    if (isOnBreak) {
+      toast({
+        title: 'End active break first',
+        description: STOP_BLOCKED_BY_BREAK_MESSAGE,
+        variant: 'error',
+      });
+      return;
+    }
     try {
       await stopTimer({
         description,
@@ -264,129 +296,234 @@ export function TimeTrackerPage() {
             <div>
               <CardTitle className="text-sm font-semibold">
                 {activeTimer
-                  ? activeTimer.status === 'running'
-                    ? 'Active Timer Running'
-                    : 'Active Timer Paused'
+                  ? isOnBreak
+                    ? 'Active Break in Progress'
+                    : 'Active Timer Running'
                   : 'Start a New Timer'}
               </CardTitle>
               <CardDescription className="text-xs">
-                Only one active timer can run per employee. Timestamps are persisted on the server.
+                {isOnBreak
+                  ? 'Work duration is paused while your break timer runs. End your break to resume or stop work.'
+                  : 'Only one active timer can run per employee. Timestamps are persisted on the server.'}
               </CardDescription>
             </div>
             {activeTimer && (
-              <Badge variant={activeTimer.status === 'running' ? 'success' : 'warning'} className="capitalize">
-                {activeTimer.status}
+              <Badge variant={isOnBreak ? 'warning' : 'success'}>
+                {isOnBreak
+                  ? `On Break · ${formatBreakCategoryLabel(activeBreak?.category ?? 'other')}`
+                  : activeTimer.status}
               </Badge>
             )}
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
           {projects.length === 0 && !loading ? (
             <div className="rounded-md border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
               You are not assigned to any active projects yet. Ask an administrator to assign you to a project.
             </div>
           ) : (
-            <div className="grid gap-3 lg:grid-cols-12 lg:items-center">
-              <div className="lg:col-span-4">
-                <Input
-                  placeholder="What are you working on?"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  onBlur={() => {
-                    if (activeTimer && description !== activeTimer.description) {
-                      void handleActiveFieldCommit({ description });
-                    }
-                  }}
-                />
-              </div>
+            <>
+              <div className="grid gap-3 lg:grid-cols-12 lg:items-center">
+                <div className="lg:col-span-4">
+                  <Input
+                    placeholder="What are you working on?"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    onBlur={() => {
+                      if (activeTimer && description !== activeTimer.description) {
+                        void handleActiveFieldCommit({ description });
+                      }
+                    }}
+                  />
+                </div>
 
-              <div className="lg:col-span-3">
-                <Select
-                  value={selectedProjectId}
-                  onValueChange={(val) => {
-                    setSelectedProjectId(val);
-                    setSelectedTaskId(NONE_TASK_VALUE);
-                    if (activeTimer) {
-                      void handleActiveFieldCommit({ project_id: val, task_id: null });
-                    }
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select project" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {projects.map((p) => (
-                      <SelectItem key={p.id} value={p.id}>
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+                <div className="lg:col-span-3">
+                  <Select
+                    value={selectedProjectId}
+                    onValueChange={(val) => {
+                      setSelectedProjectId(val);
+                      setSelectedTaskId(NONE_TASK_VALUE);
+                      if (activeTimer) {
+                        void handleActiveFieldCommit({ project_id: val, task_id: null });
+                      }
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select project" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {projects.map((p) => (
+                        <SelectItem key={p.id} value={p.id}>
+                          {p.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
 
-              <div className="lg:col-span-2">
-                <Select
-                  value={selectedTaskId}
-                  onValueChange={(val) => {
-                    setSelectedTaskId(val);
-                    if (activeTimer) {
-                      void handleActiveFieldCommit({
-                        task_id: val === NONE_TASK_VALUE ? null : val,
-                      });
-                    }
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Task (optional)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NONE_TASK_VALUE}>No specific task</SelectItem>
-                    {availableTasksForActive.map((t) => (
-                      <SelectItem key={t.id} value={t.id}>
-                        {t.title}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+                <div className="lg:col-span-2">
+                  <Select
+                    value={selectedTaskId}
+                    onValueChange={(val) => {
+                      setSelectedTaskId(val);
+                      if (activeTimer) {
+                        void handleActiveFieldCommit({
+                          task_id: val === NONE_TASK_VALUE ? null : val,
+                        });
+                      }
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Task (optional)" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={NONE_TASK_VALUE}>No specific task</SelectItem>
+                      {availableTasksForActive.map((t) => (
+                        <SelectItem key={t.id} value={t.id}>
+                          {t.title}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
 
-              <div className="flex items-center justify-between gap-2 lg:col-span-3 lg:justify-end">
-                <span className="font-mono text-xl font-semibold tabular-nums tracking-tight">
-                  {formatDurationHMS(elapsedSeconds)}
-                </span>
+                <div className="flex items-center justify-between gap-2 lg:col-span-3 lg:justify-end">
+                  <span className="font-mono text-xl font-semibold tabular-nums tracking-tight">
+                    {formatDurationHMS(elapsedSeconds)}
+                  </span>
 
-                {!activeTimer ? (
-                  <Button onClick={handleStart} disabled={mutating || !selectedProjectId}>
-                    <Play className="h-4 w-4" />
-                    Start
-                  </Button>
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      onClick={handlePauseResume}
-                      disabled={mutating}
-                      title={activeTimer.status === 'running' ? 'Pause' : 'Resume'}
-                    >
-                      {activeTimer.status === 'running' ? (
-                        <Pause className="h-4 w-4" />
-                      ) : (
-                        <Play className="h-4 w-4" />
-                      )}
+                  {!activeTimer ? (
+                    <Button onClick={handleStart} disabled={mutating || !selectedProjectId}>
+                      <Play className="h-4 w-4" />
+                      Start
                     </Button>
-                    <Button
-                      variant="destructive"
-                      onClick={handleStop}
-                      disabled={mutating}
-                    >
-                      <Square className="h-4 w-4" />
-                      Stop
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      {isOnBreak && (
+                        <Button
+                          variant="default"
+                          size="sm"
+                          onClick={handleEndBreak}
+                          disabled={mutating}
+                        >
+                          <Play className="h-4 w-4" />
+                          End Break
+                        </Button>
+                      )}
+                      <Button
+                        variant="destructive"
+                        onClick={handleStop}
+                        disabled={mutating || isOnBreak}
+                        title={
+                          isOnBreak ? STOP_BLOCKED_BY_BREAK_MESSAGE : 'Stop & save work session'
+                        }
+                      >
+                        <Square className="h-4 w-4" />
+                        Stop
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {activeTimer && isOnBreak && (
+                <div
+                  data-testid="active-break-panel"
+                  className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50/70 p-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-amber-800/60 dark:bg-amber-950/30"
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Coffee className="h-4 w-4 text-amber-700 dark:text-amber-400" />
+                      <span className="text-sm font-semibold text-amber-950 dark:text-amber-200">
+                        Active Break
+                      </span>
+                      <Badge variant="warning">
+                        {formatBreakCategoryLabel(activeBreak?.category ?? 'other')}
+                      </Badge>
+                      {activeBreak?.started_at && (
+                        <span className="text-xs text-amber-900/80 dark:text-amber-300/80">
+                          Started at {formatISTTime(activeBreak.started_at)}
+                        </span>
+                      )}
+                    </div>
+                    {activeBreak?.notes && (
+                      <p className="text-xs text-amber-900/90 dark:text-amber-300/90">
+                        Note: {activeBreak.notes}
+                      </p>
+                    )}
+                    <p className="text-xs text-amber-900/80 dark:text-amber-300/80">
+                      {STOP_BLOCKED_BY_BREAK_MESSAGE}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 sm:justify-end">
+                    <div className="text-right">
+                      <p className="text-[11px] uppercase tracking-wide text-amber-900/70 dark:text-amber-300/70">
+                        Break Elapsed
+                      </p>
+                      <p className="font-mono text-lg font-semibold tabular-nums text-amber-950 dark:text-amber-100">
+                        {formatDurationHMS(breakElapsedSeconds)}
+                      </p>
+                    </div>
+                    <Button onClick={handleEndBreak} disabled={mutating}>
+                      <Play className="h-4 w-4" />
+                      End Break
                     </Button>
                   </div>
-                )}
-              </div>
-            </div>
+                </div>
+              )}
+
+              {activeTimer && !isOnBreak && (
+                <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-1 flex-col gap-2 sm:flex-row sm:items-center">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                      <Coffee className="h-3.5 w-3.5" />
+                      <span>Take a break:</span>
+                    </div>
+                    <div className="w-full sm:w-44">
+                      <Select
+                        value={breakCategory}
+                        onValueChange={(val) => setBreakCategory(val as BreakCategory)}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue placeholder="Break category" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {BREAK_CATEGORY_OPTIONS.map((opt) => (
+                            <SelectItem key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <Input
+                      className="h-8 text-xs sm:max-w-xs"
+                      placeholder="Break note (optional)"
+                      value={breakNotes}
+                      onChange={(e) => setBreakNotes(e.target.value)}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 sm:justify-end">
+                    {(entryBreaks.length > 0 || (activeTimer.break_seconds ?? 0) > 0) && (
+                      <span className="text-xs text-muted-foreground">
+                        Breaks taken: {entryBreaks.length} (
+                        {formatDurationHuman(activeTimer.break_seconds ?? 0)})
+                      </span>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={handleStartBreak}
+                      disabled={mutating}
+                    >
+                      <Coffee className="h-3.5 w-3.5" />
+                      Start Break
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </CardContent>
       </Card>
@@ -470,6 +607,9 @@ export function TimeTrackerPage() {
                             </p>
                             <p className="text-[11px] text-muted-foreground">
                               {formatISTTime(entry.started_at)} – {formatISTTime(entry.ended_at)}
+                              {(entry.break_seconds ?? 0) > 0 && (
+                                <> · Break: {formatDurationHuman(entry.break_seconds!)}</>
+                              )}
                             </p>
                           </div>
 

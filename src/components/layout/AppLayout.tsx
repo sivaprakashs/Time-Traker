@@ -3,12 +3,12 @@ import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
   Clock,
+  Coffee,
   FolderKanban,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
-  Pause,
   Play,
   Settings,
   ShieldAlert,
@@ -22,6 +22,7 @@ import { useTheme } from '@/contexts/ThemeContext';
 import { useTimer } from '@/contexts/TimerContext';
 import { useToast } from '@/components/ui/toast';
 import { BrandLogo } from '@/components/brand/BrandLogo';
+import { STOP_BLOCKED_BY_BREAK_MESSAGE, formatBreakCategoryLabel } from '@/lib/breaks';
 import { formatDurationHMS } from '@/lib/timezone';
 import { cn, getInitials } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
@@ -65,7 +66,17 @@ export function AppLayout() {
     signOut,
   } = useAuth();
   const { theme, toggleTheme } = useTheme();
-  const { activeTimer, elapsedSeconds, mutating, pauseTimer, resumeTimer, stopTimer } = useTimer();
+  const {
+    activeTimer,
+    activeBreak,
+    isOnBreak,
+    elapsedSeconds,
+    breakElapsedSeconds,
+    mutating,
+    startBreak,
+    endBreak,
+    stopTimer,
+  } = useTimer();
   const { toast } = useToast();
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -73,26 +84,34 @@ export function AppLayout() {
   const isAdmin = isCompanyAdmin;
   const visibleNav = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
-  const handlePauseResume = async () => {
+  const handleToggleBreak = async () => {
     if (!activeTimer) return;
     try {
-      if (activeTimer.status === 'running') {
-        await pauseTimer();
-        toast({ title: 'Timer paused' });
+      if (isOnBreak) {
+        await endBreak(activeBreak?.id ?? null);
+        toast({ title: 'Break ended — timer resumed', variant: 'success' });
       } else {
-        await resumeTimer();
-        toast({ title: 'Timer resumed' });
+        await startBreak({ category: 'other' });
+        toast({ title: 'Break started' });
       }
     } catch (err) {
       toast({
         title: 'Timer action failed',
-        description: err instanceof Error ? err.message : 'Unable to update timer',
+        description: err instanceof Error ? err.message : 'Unable to update break',
         variant: 'error',
       });
     }
   };
 
   const handleStop = async () => {
+    if (isOnBreak) {
+      toast({
+        title: 'End active break first',
+        description: STOP_BLOCKED_BY_BREAK_MESSAGE,
+        variant: 'error',
+      });
+      return;
+    }
     try {
       await stopTimer();
       toast({ title: 'Time entry saved', variant: 'success' });
@@ -213,9 +232,7 @@ export function AppLayout() {
                 <span
                   className={cn(
                     'h-2 w-2 rounded-full',
-                    activeTimer.status === 'running'
-                      ? 'animate-pulse bg-emerald-500'
-                      : 'bg-amber-500',
+                    !isOnBreak ? 'animate-pulse bg-emerald-500' : 'bg-amber-500',
                   )}
                 />
                 <button
@@ -223,32 +240,48 @@ export function AppLayout() {
                   onClick={() => navigate('/tracker')}
                   className="hidden max-w-[160px] truncate text-xs font-medium hover:underline sm:inline-block cursor-pointer"
                 >
-                  {activeTimer.project?.name || 'Active Project'}
+                  {activeTimer.project?.name || 'Ad-hoc Work'}
                 </button>
                 <span className="font-mono text-xs font-semibold tabular-nums">
                   {formatDurationHMS(elapsedSeconds)}
                 </span>
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  className="h-7 w-7"
-                  disabled={mutating}
-                  onClick={handlePauseResume}
-                  title={activeTimer.status === 'running' ? 'Pause timer' : 'Resume timer'}
-                >
-                  {activeTimer.status === 'running' ? (
-                    <Pause className="h-3.5 w-3.5" />
-                  ) : (
-                    <Play className="h-3.5 w-3.5" />
-                  )}
-                </Button>
+                {isOnBreak && (
+                  <Badge variant="warning" className="hidden md:inline-flex">
+                    {formatBreakCategoryLabel(activeBreak?.category ?? 'other')} ·{' '}
+                    {formatDurationHMS(breakElapsedSeconds)}
+                  </Badge>
+                )}
+                {isOnBreak ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    disabled={mutating}
+                    onClick={handleToggleBreak}
+                    title="End active break and resume timer"
+                  >
+                    <Play className="h-3 w-3" />
+                    End Break
+                  </Button>
+                ) : (
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    className="h-7 w-7"
+                    disabled={mutating}
+                    onClick={handleToggleBreak}
+                    title="Start break"
+                  >
+                    <Coffee className="h-3.5 w-3.5" />
+                  </Button>
+                )}
                 <Button
                   size="icon-sm"
                   variant="destructive"
                   className="h-7 w-7"
-                  disabled={mutating}
+                  disabled={mutating || isOnBreak}
                   onClick={handleStop}
-                  title="Stop & save timer"
+                  title={isOnBreak ? STOP_BLOCKED_BY_BREAK_MESSAGE : 'Stop & save timer'}
                 >
                   <Square className="h-3 w-3" />
                 </Button>

@@ -3,6 +3,8 @@ import { requireSupabase } from '@/lib/supabase';
 import { istDateTimeToUtcIso } from '@/lib/timezone';
 import type {
   AccountStatus,
+  BreakCategory,
+  BreakSession,
   Company,
   CompanyMembership,
   Invitation,
@@ -300,6 +302,61 @@ async function hydrateTimeEntry(entryId: string): Promise<TimeEntryWithRelations
     .single();
   if (error) throw new Error(error.message);
   return data as TimeEntryWithRelations;
+}
+
+export async function fetchBreakSessionsForEntry(timeEntryId: string): Promise<BreakSession[]> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('break_sessions')
+    .select('*')
+    .eq('time_entry_id', timeEntryId)
+    .is('deleted_at', null)
+    .order('started_at', { ascending: true });
+  if (error) throw new Error(error.message);
+  return (data ?? []) as BreakSession[];
+}
+
+export async function fetchActiveBreakSession(timeEntryId: string): Promise<BreakSession | null> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('break_sessions')
+    .select('*')
+    .eq('time_entry_id', timeEntryId)
+    .is('ended_at', null)
+    .is('deleted_at', null)
+    .order('started_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return (data as BreakSession | null) ?? null;
+}
+
+export async function startBreakSession(payload: {
+  entryId: string;
+  category?: BreakCategory;
+  notes?: string;
+}): Promise<TimeEntryWithRelations> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('start_break', {
+    p_entry_id: payload.entryId,
+    p_category: payload.category ?? 'other',
+    p_notes: (payload.notes ?? '').trim(),
+  });
+  if (error) throw new Error(error.message);
+  return hydrateTimeEntry((data as { id: string }).id);
+}
+
+export async function endBreakSession(payload: {
+  entryId: string;
+  breakId?: string | null;
+}): Promise<TimeEntryWithRelations> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('end_break', {
+    p_entry_id: payload.entryId,
+    p_break_id: payload.breakId ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return hydrateTimeEntry((data as { id: string }).id);
 }
 
 export async function createManualTimeEntry(payload: {
