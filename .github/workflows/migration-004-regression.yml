@@ -1,0 +1,148 @@
+name: Migration 004 PostgreSQL 17 Regression
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - staging
+  pull_request:
+    branches:
+      - main
+      - staging
+
+concurrency:
+  group: migration-004-regression-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  migration-004-regression:
+    name: PG17 Migration 004 & App Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run lint, unit/contract tests, and staging build
+        run: |
+          npm run lint
+          npm test
+          npm run build:staging
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v3
+        with:
+          version: "3.5.0"
+
+      - name: Ensure psql client is available
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          psql --version
+
+      - name: Start disposable local Supabase stack (PostgreSQL 17)
+        run: supabase start
+
+      - name: Apply migrations 001–004 locally in order
+        run: |
+          supabase db reset --no-seed
+          supabase migration list
+
+      - name: Verify local PostgreSQL 17 and migration versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          DB_URL="$(supabase status -o env | grep '^DB_URL=' | head -n1 | cut -d'=' -f2- | tr -d '"\r')"
+          test -n "$DB_URL"
+          case "$DB_URL" in
+            postgresql://*127.0.0.1*|postgresql://*localhost*|postgres://*127.0.0.1*|postgres://*localhost*) ;;
+            *)
+              echo "ERROR: Refusing non-local DB_URL host." >&2
+              exit 1
+              ;;
+          esac
+          SERVER_VERSION_NUM="$(psql "$DB_URL" -v ON_ERROR_STOP=1 -t -A -c 'SHOW server_version_num;')"
+          SERVER_VERSION="$(psql "$DB_URL" -v ON_ERROR_STOP=1 -t -A -c 'SHOW server_version;')"
+          echo "Local PostgreSQL version: ${SERVER_VERSION} (${SERVER_VERSION_NUM})"
+          if [ "$SERVER_VERSION_NUM" -lt 170000 ] || [ "$SERVER_VERSION_NUM" -ge 180000 ]; then
+            echo "ERROR: Expected PostgreSQL major version 17, got server_version_num=${SERVER_VERSION_NUM}" >&2
+            exit 1
+          fi
+          APPLIED_VERSIONS="$(psql "$DB_URL" -v ON_ERROR_STOP=1 -t -A -c "SELECT string_agg(version, ',' ORDER BY version) FROM supabase_migrations.schema_migrations;")"
+          echo "Applied local migrations: ${APPLIED_VERSIONS}"
+          if [ "$APPLIED_VERSIONS" != "001,002,003,004" ]; then
+            echo "ERROR: Expected local migrations 001,002,003,004, got '${APPLIED_VERSIONS}'" >&2
+            exit 1
+          fi
+
+      - name: Execute Migration 004 PostgreSQL regression tests (fail-fast)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DB_URL="$(supabase status -o env | grep '^DB_URL=' | head -n1 | cut -d'=' -f2- | tr -d '"\r')"
+          test -n "$DB_URL"
+          case "$DB_URL" in
+            postgresql://*127.0.0.1*|postgresql://*localhost*|postgres://*127.0.0.1*|postgres://*localhost*) ;;
+            *)
+              echo "ERROR: Refusing non-local DB_URL host." >&2
+              exit 1
+              ;;
+          esac
+          LOG_FILE="${RUNNER_TEMP}/migration-004-regression.log"
+          psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/004_adhoc_and_break_tracking.sql 2>&1 | tee "$LOG_FILE"
+          if ! grep -Eq 'NOTICE:[[:space:]]+ALL 60 EXECUTABLE SQL ASSERTIONS PASSED FOR MIGRATION 004\.' "$LOG_FILE"; then
+            echo "ERROR: Expected notice 'ALL 60 EXECUTABLE SQL ASSERTIONS PASSED FOR MIGRATION 004.' was not found." >&2
+            exit 1
+          fi
+          if ! grep -Eq '^ROLLBACK$' "$LOG_FILE"; then
+            echo "ERROR: Expected top-level ROLLBACK confirmation line was not found." >&2
+            exit 1
+          fi
+          LEFTOVER_COUNT="$(psql "$DB_URL" -v ON_ERROR_STOP=1 -t -A -c "SELECT (SELECT count(*) FROM public.companies) + (SELECT count(*) FROM auth.users);")"
+          if [ "$LEFTOVER_COUNT" != "0" ]; then
+            echo "ERROR: Expected 0 leftover rows after ROLLBACK, found ${LEFTOVER_COUNT}." >&2
+            exit 1
+          fi
+
+      - name: Write workflow summary
+        if: always()
+        shell: bash
+        run: |
+          LOG_FILE="${RUNNER_TEMP}/migration-004-regression.log"
+          {
+            echo "### Migration 004 PostgreSQL 17 Regression"
+            if [ -f "$LOG_FILE" ]; then
+              grep -E 'ASSERTION FAILED|ERROR:|DETAIL:|CONTEXT:|NOTICE:[[:space:]]+ALL .* EXECUTABLE SQL ASSERTIONS PASSED|^ROLLBACK$' "$LOG_FILE" | tail -n 30 || true
+            else
+              echo "SQL test log was not generated (an earlier step failed)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SQL test output log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-004-regression-log
+          path: ${{ runner.temp }}/migration-004-regression.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Stop disposable local Supabase stack
+        if: always()
+        run: supabase stop --no-backup || true

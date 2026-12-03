@@ -11,6 +11,7 @@ import {
   Pause,
   Play,
   Settings,
+  ShieldAlert,
   Square,
   Sun,
   Users,
@@ -50,14 +51,26 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 export function AppLayout() {
-  const { profile, user, signOut } = useAuth();
+  const {
+    profile,
+    user,
+    workspaces,
+    activeWorkspace,
+    activeCompanyId,
+    activeRole,
+    isCompanyAdmin,
+    inviteError,
+    clearInviteError,
+    switchWorkspace,
+    signOut,
+  } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { activeTimer, elapsedSeconds, mutating, pauseTimer, resumeTimer, stopTimer } = useTimer();
   const { toast } = useToast();
   const navigate = useNavigate();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = isCompanyAdmin;
   const visibleNav = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
 
   const handlePauseResume = async () => {
@@ -173,9 +186,24 @@ export function AppLayout() {
             >
               <Menu className="h-4 w-4" />
             </Button>
-            <span className="hidden text-xs font-medium text-muted-foreground sm:inline-block">
-              Tymvex Workspace
-            </span>
+            {workspaces.length > 1 ? (
+              <select
+                aria-label="Switch workspace"
+                value={activeCompanyId ?? ''}
+                onChange={(e) => switchWorkspace(e.target.value)}
+                className="hidden h-7 rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground sm:inline-block"
+              >
+                {workspaces.map((w) => (
+                  <option key={w.company_id} value={w.company_id}>
+                    {w.company_name}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="hidden text-xs font-medium text-muted-foreground sm:inline-block">
+                {activeWorkspace?.company_name || 'Tymvex Workspace'}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -262,7 +290,7 @@ export function AppLayout() {
                     </p>
                   </div>
                   <Badge variant={isAdmin ? 'default' : 'secondary'} className="hidden capitalize sm:inline-flex">
-                    {profile?.role || 'employee'}
+                    {(activeRole || profile?.role || 'employee').replace('_', ' ')}
                   </Badge>
                 </button>
               </DropdownMenuTrigger>
@@ -294,6 +322,26 @@ export function AppLayout() {
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 lg:p-6">
+          {inviteError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>
+                  Workspace invitation could not be applied: {inviteError}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={clearInviteError}
+                className="shrink-0 font-medium underline cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           <Outlet />
         </main>
       </div>

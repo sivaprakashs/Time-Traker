@@ -67,9 +67,9 @@ type ViewMode = 'daily' | 'weekly' | 'monthly' | 'custom';
 const ALL_VALUE = '__all__';
 
 export function ReportsPage() {
-  const { user, profile, getServerNowMs } = useAuth();
+  const { user, profile, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
   const { toast } = useToast();
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = isCompanyAdmin;
 
   const [viewMode, setViewMode] = useState<ViewMode>('weekly');
   const [anchorDate, setAnchorDate] = useState<string>(getISTDateString());
@@ -109,8 +109,8 @@ export function ReportsPage() {
     void (async () => {
       try {
         const [bundle, profilesList] = await Promise.all([
-          fetchProjectsBundle(),
-          isAdmin ? fetchTeamProfiles() : Promise.resolve([] as Profile[]),
+          fetchProjectsBundle(activeCompanyId),
+          isAdmin ? fetchTeamProfiles(activeCompanyId) : Promise.resolve([] as Profile[]),
         ]);
         setProjects(bundle.projects);
         setTasks(bundle.tasks);
@@ -119,7 +119,7 @@ export function ReportsPage() {
         // Handled cleanly in main fetch
       }
     })();
-  }, [isAdmin, profile, user]);
+  }, [activeCompanyId, isAdmin, profile, user]);
 
   const loadReports = useCallback(async () => {
     if (!user || !profile) return;
@@ -133,6 +133,7 @@ export function ReportsPage() {
 
       const [rangeEntries, monthEntries] = await Promise.all([
         fetchTimeEntries({
+          companyId: activeCompanyId,
           startDate: dateRange.start,
           endDate: dateRange.end,
           projectId: projectFilter !== ALL_VALUE ? projectFilter : undefined,
@@ -140,6 +141,7 @@ export function ReportsPage() {
           includeActive: true,
         }),
         fetchTimeEntries({
+          companyId: activeCompanyId,
           startDate: monthBounds.start,
           endDate: monthBounds.end,
           projectId: projectFilter !== ALL_VALUE ? projectFilter : undefined,
@@ -163,6 +165,7 @@ export function ReportsPage() {
       setLoading(false);
     }
   }, [
+    activeCompanyId,
     dateRange.end,
     dateRange.start,
     employeeFilter,

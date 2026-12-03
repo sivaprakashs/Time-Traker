@@ -41,7 +41,7 @@ import type { Project, Task, TimeEntryWithRelations } from '@/types/database';
 const NONE_TASK_VALUE = '__none__';
 
 export function TimeTrackerPage() {
-  const { user, getServerNowMs } = useAuth();
+  const { user, activeCompanyId, getServerNowMs } = useAuth();
   const {
     activeTimer,
     elapsedSeconds,
@@ -73,8 +73,13 @@ export function TimeTrackerPage() {
     setLoading(true);
     try {
       const [bundle, myEntries] = await Promise.all([
-        fetchProjectsBundle(),
-        fetchTimeEntries({ userId: user.id, includeActive: false, limit: 100 }),
+        fetchProjectsBundle(activeCompanyId),
+        fetchTimeEntries({
+          companyId: activeCompanyId,
+          userId: user.id,
+          includeActive: false,
+          limit: 100,
+        }),
       ]);
       const activeProjects = bundle.projects.filter((p) => p.status === 'active');
       setProjects(activeProjects);
@@ -93,7 +98,7 @@ export function TimeTrackerPage() {
     } finally {
       setLoading(false);
     }
-  }, [toast, user]);
+  }, [activeCompanyId, toast, user]);
 
   useEffect(() => {
     void loadData();

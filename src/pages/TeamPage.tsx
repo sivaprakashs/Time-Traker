@@ -71,11 +71,11 @@ import type {
   Project,
   Task,
   TimeEntryWithRelations,
-  UserRole,
+  WorkspaceRole,
 } from '@/types/database';
 
 export function TeamPage() {
-  const { user, getServerNowMs } = useAuth();
+  const { user, activeCompanyId, getServerNowMs } = useAuth();
   const { toast } = useToast();
 
   const [members, setMembers] = useState<Profile[]>([]);
@@ -89,7 +89,7 @@ export function TeamPage() {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
-  const [inviteRole, setInviteRole] = useState<UserRole>('employee');
+  const [inviteRole, setInviteRole] = useState<WorkspaceRole>('employee');
   const [inviteDept, setInviteDept] = useState('');
   const [inviteTitle, setInviteTitle] = useState('');
   const [inviting, setInviting] = useState(false);
@@ -106,7 +106,7 @@ export function TeamPage() {
   const [editName, setEditName] = useState('');
   const [editDept, setEditDept] = useState('');
   const [editTitle, setEditTitle] = useState('');
-  const [editRole, setEditRole] = useState<UserRole>('employee');
+  const [editRole, setEditRole] = useState<WorkspaceRole>('employee');
   const [editStatus, setEditStatus] = useState<AccountStatus>('active');
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -120,14 +120,15 @@ export function TeamPage() {
       const fetchStart =
         weekBounds.start < monthBounds.start ? weekBounds.start : monthBounds.start;
       const [profilesData, invitesData, entriesData, bundle] = await Promise.all([
-        fetchTeamProfiles(),
-        fetchInvitations(),
+        fetchTeamProfiles(activeCompanyId),
+        fetchInvitations(activeCompanyId),
         fetchTimeEntries({
+          companyId: activeCompanyId,
           startDate: fetchStart,
           endDate: monthBounds.end > weekBounds.end ? monthBounds.end : weekBounds.end,
           includeActive: true,
         }),
-        fetchProjectsBundle(),
+        fetchProjectsBundle(activeCompanyId),
       ]);
       setMembers(profilesData);
       setInvitations(invitesData);
@@ -143,7 +144,7 @@ export function TeamPage() {
     } finally {
       setLoading(false);
     }
-  }, [monthBounds.end, monthBounds.start, toast, weekBounds.end, weekBounds.start]);
+  }, [activeCompanyId, monthBounds.end, monthBounds.start, toast, weekBounds.end, weekBounds.start]);
 
   useEffect(() => {
     void loadData();
@@ -246,7 +247,7 @@ export function TeamPage() {
     setEditName(member.full_name);
     setEditDept(member.department);
     setEditTitle(member.job_title);
-    setEditRole(member.role);
+    setEditRole(member.workspace_role ?? member.role);
     setEditStatus(member.status);
   };
 
@@ -263,13 +264,19 @@ export function TeamPage() {
     }
     setSavingEdit(true);
     try {
-      await updateTeamMemberProfile(editingMember.id, {
-        full_name: editName.trim(),
-        department: editDept.trim(),
-        job_title: editTitle.trim(),
-        role: editRole,
-        status: editStatus,
-      });
+      const isTargetOwner = editingMember.workspace_role === 'owner';
+      const isEditingSelf = editingMember.id === user?.id;
+      await updateTeamMemberProfile(
+        editingMember.id,
+        {
+          ...(isEditingSelf ? { full_name: editName.trim() } : {}),
+          department: editDept.trim(),
+          job_title: editTitle.trim(),
+          role: isTargetOwner ? 'owner' : editRole,
+          status: isTargetOwner ? 'active' : editStatus,
+        },
+        activeCompanyId,
+      );
       setEditingMember(null);
       toast({ title: 'Employee account updated', variant: 'success' });
       await loadData();
@@ -406,10 +413,15 @@ export function TeamPage() {
                       </TableCell>
                       <TableCell>
                         <Badge
-                          variant={member.role === 'admin' ? 'default' : 'secondary'}
+                          variant={
+                            (member.workspace_role ?? member.role) === 'owner' ||
+                            member.role === 'admin'
+                              ? 'default'
+                              : 'secondary'
+                          }
                           className="capitalize"
                         >
-                          {member.role}
+                          {(member.workspace_role ?? member.role).replace('_', ' ')}
                         </Badge>
                       </TableCell>
                       <TableCell>
@@ -596,13 +608,15 @@ export function TeamPage() {
                   <Label>Role</Label>
                   <Select
                     value={inviteRole}
-                    onValueChange={(v) => setInviteRole(v as UserRole)}
+                    onValueChange={(v) => setInviteRole(v as WorkspaceRole)}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="employee">Employee</SelectItem>
+                      <SelectItem value="team_leader">Team Leader</SelectItem>
+                      <SelectItem value="manager">Manager</SelectItem>
                       <SelectItem value="admin">Admin</SelectItem>
                     </SelectContent>
                   </Select>
@@ -782,8 +796,14 @@ export function TeamPage() {
               <Input
                 id="editEmpName"
                 value={editName}
+                disabled={editingMember?.id !== user?.id}
                 onChange={(e) => setEditName(e.target.value)}
               />
+              {editingMember?.id !== user?.id && (
+                <p className="text-[11px] text-muted-foreground">
+                  Managed by the user in Account Settings.
+                </p>
+              )}
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -808,12 +828,21 @@ export function TeamPage() {
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label>Role</Label>
-                <Select value={editRole} onValueChange={(v) => setEditRole(v as UserRole)}>
+                <Select
+                  value={editRole}
+                  disabled={editingMember?.workspace_role === 'owner'}
+                  onValueChange={(v) => setEditRole(v as WorkspaceRole)}
+                >
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
+                    {editingMember?.workspace_role === 'owner' && (
+                      <SelectItem value="owner">Owner</SelectItem>
+                    )}
                     <SelectItem value="employee">Employee</SelectItem>
+                    <SelectItem value="team_leader">Team Leader</SelectItem>
+                    <SelectItem value="manager">Manager</SelectItem>
                     <SelectItem value="admin">Admin</SelectItem>
                   </SelectContent>
                 </Select>
@@ -822,6 +851,7 @@ export function TeamPage() {
                 <Label>Account Status</Label>
                 <Select
                   value={editStatus}
+                  disabled={editingMember?.workspace_role === 'owner'}
                   onValueChange={(v) => setEditStatus(v as AccountStatus)}
                 >
                   <SelectTrigger>

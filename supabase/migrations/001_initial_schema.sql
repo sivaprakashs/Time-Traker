@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS public.invitations (
   role text NOT NULL DEFAULT 'employee' CHECK (role IN ('admin', 'employee')),
   department text NOT NULL DEFAULT '',
   job_title text NOT NULL DEFAULT '',
-  token text UNIQUE NOT NULL DEFAULT encode(gen_random_bytes(24), 'hex'),
+  token text UNIQUE NOT NULL DEFAULT encode(extensions.gen_random_bytes(24), 'hex'),
   invited_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'revoked')),
   expires_at timestamptz NOT NULL DEFAULT (now() + interval '7 days'),

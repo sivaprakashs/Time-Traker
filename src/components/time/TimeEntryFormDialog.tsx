@@ -91,6 +91,8 @@ export function TimeEntryFormDialog({
     [projectId, tasks],
   );
 
+  const isCompletedTimer = Boolean(editingEntry && editingEntry.entry_type === 'timer');
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!projectId) return;
@@ -101,9 +103,13 @@ export function TimeEntryFormDialog({
           project_id: projectId,
           task_id: taskId === NONE_TASK_VALUE ? null : taskId,
           description,
-          work_date: workDate,
-          start_time: startTime,
-          end_time: endTime,
+          ...(isCompletedTimer
+            ? {}
+            : {
+                work_date: workDate,
+                start_time: startTime,
+                end_time: endTime,
+              }),
         });
         toast({ title: 'Time entry updated', variant: 'success' });
       } else {
@@ -189,7 +195,8 @@ export function TimeEntryFormDialog({
               <Input
                 id="entryWorkDate"
                 type="date"
-                required
+                required={!isCompletedTimer}
+                disabled={isCompletedTimer}
                 value={workDate}
                 onChange={(e) => setWorkDate(e.target.value)}
               />
@@ -199,7 +206,8 @@ export function TimeEntryFormDialog({
               <Input
                 id="entryStartTime"
                 type="time"
-                required
+                required={!isCompletedTimer}
+                disabled={isCompletedTimer}
                 value={startTime}
                 onChange={(e) => setStartTime(e.target.value)}
               />
@@ -209,12 +217,18 @@ export function TimeEntryFormDialog({
               <Input
                 id="entryEndTime"
                 type="time"
-                required
+                required={!isCompletedTimer}
+                disabled={isCompletedTimer}
                 value={endTime}
                 onChange={(e) => setEndTime(e.target.value)}
               />
             </div>
           </div>
+          {isCompletedTimer && (
+            <p className="text-xs text-muted-foreground">
+              Timestamps and duration are server-calculated for timer entries and cannot be modified.
+            </p>
+          )}
 
           <div className="space-y-1.5">
             <Label htmlFor="entryDesc">Work Description</Label>

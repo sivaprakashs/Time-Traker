@@ -75,9 +75,9 @@ import type {
 } from '@/types/database';
 
 export function ProjectsPage() {
-  const { user, profile, getServerNowMs } = useAuth();
+  const { user, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
   const { toast } = useToast();
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = isCompanyAdmin;
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -115,9 +115,9 @@ export function ProjectsPage() {
     setLoading(true);
     try {
       const [bundle, timeData, teamList] = await Promise.all([
-        fetchProjectsBundle(),
-        fetchTimeEntries({ includeActive: true }),
-        isAdmin ? fetchTeamProfiles() : Promise.resolve([] as Profile[]),
+        fetchProjectsBundle(activeCompanyId),
+        fetchTimeEntries({ companyId: activeCompanyId, includeActive: true }),
+        isAdmin ? fetchTeamProfiles(activeCompanyId) : Promise.resolve([] as Profile[]),
       ]);
       setProjects(bundle.projects);
       setTasks(bundle.tasks);
@@ -141,7 +141,7 @@ export function ProjectsPage() {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, toast, user]);
+  }, [activeCompanyId, isAdmin, toast, user]);
 
   useEffect(() => {
     void loadData();

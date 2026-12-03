@@ -1,7 +1,10 @@
+import { formatWorkspaceCreationError, validateCreatedCompanyResponse } from '@/lib/onboarding';
 import { requireSupabase } from '@/lib/supabase';
 import { istDateTimeToUtcIso } from '@/lib/timezone';
 import type {
   AccountStatus,
+  Company,
+  CompanyMembership,
   Invitation,
   InvitationLookup,
   Profile,
@@ -11,15 +14,31 @@ import type {
   Task,
   TaskStatus,
   TeamDashboardSummary,
+  TimeEntryLockStatus,
   TimeEntryWithRelations,
   UserRole,
+  WorkspaceRole,
 } from '@/types/database';
 
-const TIME_ENTRY_SELECT = `
+let _activeCompanyId: string | null = null;
+
+export function setActiveCompanyContext(companyId: string | null): void {
+  _activeCompanyId = companyId;
+}
+
+export function getActiveCompanyContext(): string | null {
+  return _activeCompanyId;
+}
+
+function resolveCompanyId(explicitCompanyId?: string | null): string | null {
+  return explicitCompanyId ?? _activeCompanyId ?? null;
+}
+
+export const TIME_ENTRY_SELECT = `
   *,
   project:projects(id, name, code, color),
   task:tasks(id, title, status),
-  profile:profiles(id, full_name, email, department, role)
+  profile:profiles!time_entries_user_id_fkey(id, full_name, email, department)
 `;
 
 export interface ProjectBundle {
@@ -28,12 +47,24 @@ export interface ProjectBundle {
   members: ProjectMember[];
 }
 
-export async function fetchProjectsBundle(): Promise<ProjectBundle> {
+export async function fetchProjectsBundle(companyId?: string | null): Promise<ProjectBundle> {
   const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+
+  let projectsQuery = client.from('projects').select('*').order('created_at', { ascending: false });
+  let tasksQuery = client.from('tasks').select('*').order('created_at', { ascending: true });
+  let membersQuery = client.from('project_members').select('*');
+
+  if (cid) {
+    projectsQuery = projectsQuery.eq('company_id', cid);
+    tasksQuery = tasksQuery.eq('company_id', cid);
+    membersQuery = membersQuery.eq('company_id', cid);
+  }
+
   const [projectsRes, tasksRes, membersRes] = await Promise.all([
-    client.from('projects').select('*').order('created_at', { ascending: false }),
-    client.from('tasks').select('*').order('created_at', { ascending: true }),
-    client.from('project_members').select('*'),
+    projectsQuery,
+    tasksQuery,
+    membersQuery,
   ]);
 
   if (projectsRes.error) throw new Error(projectsRes.error.message);
@@ -48,6 +79,7 @@ export async function fetchProjectsBundle(): Promise<ProjectBundle> {
 }
 
 export async function createProject(payload: {
+  company_id?: string;
   name: string;
   code?: string;
   description?: string;
@@ -57,10 +89,16 @@ export async function createProject(payload: {
   memberIds?: string[];
 }): Promise<Project> {
   const client = requireSupabase();
-  const { memberIds, ...projectData } = payload;
+  const { memberIds, company_id, ...projectData } = payload;
+  const cid = resolveCompanyId(company_id);
+  if (!cid) {
+    throw new Error('No active workspace selected.');
+  }
+
   const { data, error } = await client
     .from('projects')
     .insert({
+      company_id: cid,
       name: projectData.name.trim(),
       code: projectData.code?.trim() ?? '',
       description: projectData.description?.trim() ?? '',
@@ -79,6 +117,7 @@ export async function createProject(payload: {
   if (uniqueMemberIds.length > 0) {
     const { error: memberError } = await client.from('project_members').insert(
       uniqueMemberIds.map((uid) => ({
+        company_id: cid,
         project_id: project.id,
         user_id: uid,
         assigned_by: projectData.created_by,
@@ -123,11 +162,24 @@ export async function setProjectMembers(
   projectId: string,
   userIds: string[],
   assignedBy: string,
+  companyId?: string | null,
 ): Promise<void> {
   const client = requireSupabase();
+  let cid = resolveCompanyId(companyId);
+  if (!cid) {
+    const { data: proj, error: projErr } = await client
+      .from('projects')
+      .select('company_id')
+      .eq('id', projectId)
+      .single();
+    if (projErr) throw new Error(projErr.message);
+    cid = (proj as { company_id: string }).company_id;
+  }
+
   const { error: deleteErr } = await client
     .from('project_members')
     .delete()
+    .eq('company_id', cid)
     .eq('project_id', projectId);
   if (deleteErr) throw new Error(deleteErr.message);
 
@@ -136,6 +188,7 @@ export async function setProjectMembers(
 
   const { error: insertErr } = await client.from('project_members').insert(
     uniqueIds.map((userId) => ({
+      company_id: cid,
       project_id: projectId,
       user_id: userId,
       assigned_by: assignedBy,
@@ -145,6 +198,7 @@ export async function setProjectMembers(
 }
 
 export async function createTask(payload: {
+  company_id?: string;
   project_id: string;
   title: string;
   description?: string;
@@ -152,9 +206,21 @@ export async function createTask(payload: {
   created_by: string;
 }): Promise<Task> {
   const client = requireSupabase();
+  let cid = resolveCompanyId(payload.company_id);
+  if (!cid) {
+    const { data: proj, error: projErr } = await client
+      .from('projects')
+      .select('company_id')
+      .eq('id', payload.project_id)
+      .single();
+    if (projErr) throw new Error(projErr.message);
+    cid = (proj as { company_id: string }).company_id;
+  }
+
   const { data, error } = await client
     .from('tasks')
     .insert({
+      company_id: cid,
       project_id: payload.project_id,
       title: payload.title.trim(),
       description: payload.description?.trim() ?? '',
@@ -191,6 +257,7 @@ export async function deleteTask(taskId: string): Promise<void> {
 }
 
 export interface TimeEntryFilters {
+  companyId?: string | null;
   userId?: string;
   projectId?: string;
   startDate?: string;
@@ -203,12 +270,15 @@ export async function fetchTimeEntries(
   filters: TimeEntryFilters = {},
 ): Promise<TimeEntryWithRelations[]> {
   const client = requireSupabase();
+  const cid = resolveCompanyId(filters.companyId);
   let query = client
     .from('time_entries')
     .select(TIME_ENTRY_SELECT)
+    .is('deleted_at', null)
     .order('work_date', { ascending: false })
     .order('created_at', { ascending: false });
 
+  if (cid) query = query.eq('company_id', cid);
   if (filters.userId) query = query.eq('user_id', filters.userId);
   if (filters.projectId) query = query.eq('project_id', filters.projectId);
   if (filters.startDate) query = query.gte('work_date', filters.startDate);
@@ -221,7 +291,19 @@ export async function fetchTimeEntries(
   return (data ?? []) as TimeEntryWithRelations[];
 }
 
+async function hydrateTimeEntry(entryId: string): Promise<TimeEntryWithRelations> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('time_entries')
+    .select(TIME_ENTRY_SELECT)
+    .eq('id', entryId)
+    .single();
+  if (error) throw new Error(error.message);
+  return data as TimeEntryWithRelations;
+}
+
 export async function createManualTimeEntry(payload: {
+  company_id?: string | null;
   user_id: string;
   project_id: string;
   task_id?: string | null;
@@ -242,27 +324,18 @@ export async function createManualTimeEntry(payload: {
     throw new Error('End time must be after start time.');
   }
 
-  const { data, error } = await client
-    .from('time_entries')
-    .insert({
-      user_id: payload.user_id,
-      project_id: payload.project_id,
-      task_id: payload.task_id || null,
-      description: payload.description.trim(),
-      status: 'completed',
-      entry_type: 'manual',
-      work_date: payload.work_date,
-      started_at: startedIso,
-      ended_at: endedIso,
-      last_resumed_at: null,
-      accumulated_seconds: diffSeconds,
-      duration_seconds: diffSeconds,
-    })
-    .select(TIME_ENTRY_SELECT)
-    .single();
+  const { data, error } = await client.rpc('create_manual_time_entry', {
+    p_project_id: payload.project_id,
+    p_started_at: startedIso,
+    p_ended_at: endedIso,
+    p_task_id: payload.task_id || null,
+    p_description: payload.description.trim(),
+    p_target_user_id: payload.user_id,
+    p_company_id: resolveCompanyId(payload.company_id),
+  });
 
   if (error) throw new Error(error.message);
-  return data as TimeEntryWithRelations;
+  return hydrateTimeEntry((data as { id: string }).id);
 }
 
 export async function updateTimeEntry(
@@ -271,19 +344,17 @@ export async function updateTimeEntry(
     project_id: string;
     task_id?: string | null;
     description: string;
-    work_date: string;
+    work_date?: string;
     start_time?: string;
     end_time?: string;
-    duration_seconds?: number;
   },
 ): Promise<TimeEntryWithRelations> {
   const client = requireSupabase();
 
-  let startedIso: string | undefined;
-  let endedIso: string | undefined;
-  let computedSeconds = payload.duration_seconds;
+  let startedIso: string | null = null;
+  let endedIso: string | null = null;
 
-  if (payload.start_time && payload.end_time) {
+  if (payload.work_date && payload.start_time && payload.end_time) {
     startedIso = istDateTimeToUtcIso(payload.work_date, payload.start_time);
     endedIso = istDateTimeToUtcIso(payload.work_date, payload.end_time);
     const diff = Math.floor(
@@ -292,49 +363,123 @@ export async function updateTimeEntry(
     if (!Number.isFinite(diff) || diff <= 0) {
       throw new Error('End time must be after start time.');
     }
-    computedSeconds = diff;
   }
 
-  const updatePatch: Record<string, unknown> = {
-    project_id: payload.project_id,
-    task_id: payload.task_id || null,
-    description: payload.description.trim(),
-    work_date: payload.work_date,
-  };
-
-  if (startedIso && endedIso && computedSeconds !== undefined) {
-    updatePatch.started_at = startedIso;
-    updatePatch.ended_at = endedIso;
-    updatePatch.accumulated_seconds = computedSeconds;
-    updatePatch.duration_seconds = computedSeconds;
-  }
-
-  const { data, error } = await client
-    .from('time_entries')
-    .update(updatePatch)
-    .eq('id', entryId)
-    .select(TIME_ENTRY_SELECT)
-    .single();
+  const { data, error } = await client.rpc('update_time_entry', {
+    p_entry_id: entryId,
+    p_project_id: payload.project_id,
+    p_task_id: payload.task_id || null,
+    p_set_task_null: !payload.task_id,
+    p_description: payload.description.trim(),
+    p_started_at: startedIso,
+    p_ended_at: endedIso,
+  });
 
   if (error) throw new Error(error.message);
-  return data as TimeEntryWithRelations;
+  return hydrateTimeEntry((data as { id: string }).id);
 }
 
-export async function deleteTimeEntry(entryId: string): Promise<void> {
+export async function deleteTimeEntry(entryId: string, reason = ''): Promise<void> {
   const client = requireSupabase();
-  const { error } = await client.from('time_entries').delete().eq('id', entryId);
+  const { error } = await client.rpc('soft_delete_time_entry', {
+    p_entry_id: entryId,
+    p_reason: reason,
+  });
   if (error) throw new Error(error.message);
 }
 
-export async function fetchTeamDashboardSummary(): Promise<TeamDashboardSummary> {
+export async function setTimeEntryLockStatus(
+  entryId: string,
+  lockStatus: TimeEntryLockStatus,
+  reason = '',
+): Promise<TimeEntryWithRelations> {
   const client = requireSupabase();
-  const { data, error } = await client.rpc('get_team_dashboard_summary');
+  const { data, error } = await client.rpc('set_time_entry_lock_status', {
+    p_entry_id: entryId,
+    p_lock_status: lockStatus,
+    p_reason: reason,
+  });
+  if (error) throw new Error(error.message);
+  return hydrateTimeEntry((data as { id: string }).id);
+}
+
+export async function createCompanyWorkspace(payload: {
+  name: string;
+  slug: string;
+  timezone?: string;
+}): Promise<Company> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('create_company_workspace', {
+    p_name: payload.name.trim(),
+    p_slug: payload.slug.trim().toLowerCase(),
+    p_timezone: (payload.timezone ?? 'Asia/Kolkata').trim() || 'Asia/Kolkata',
+  });
+  if (error) {
+    throw new Error(formatWorkspaceCreationError(error));
+  }
+  return validateCreatedCompanyResponse(data);
+}
+
+export async function acceptCompanyInvitation(token: string): Promise<CompanyMembership> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('accept_company_invitation', {
+    p_token: token,
+  });
+  if (error) throw new Error(error.message);
+  return data as CompanyMembership;
+}
+
+export async function fetchTeamDashboardSummary(
+  companyId?: string | null,
+): Promise<TeamDashboardSummary> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  const { data, error } = await client.rpc('get_team_dashboard_summary', {
+    p_company_id: cid,
+  });
   if (error) throw new Error(error.message);
   return data as TeamDashboardSummary;
 }
 
-export async function fetchTeamProfiles(): Promise<Profile[]> {
+export async function fetchTeamProfiles(companyId?: string | null): Promise<Profile[]> {
   const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  if (cid) {
+    const { data, error } = await client.rpc('get_company_directory', {
+      p_company_id: cid,
+    });
+    if (error) throw new Error(error.message);
+
+    return (Array.isArray(data) ? data : []).map((row) => {
+      const rec = row as {
+        id: string;
+        email: string | null;
+        full_name: string;
+        workspace_role: WorkspaceRole;
+        role: UserRole;
+        status: string;
+        department: string;
+        job_title: string;
+        timezone: string;
+        created_at: string;
+        updated_at: string;
+      };
+      return {
+        id: rec.id,
+        email: rec.email ?? '',
+        full_name: rec.full_name ?? '',
+        workspace_role: rec.workspace_role,
+        role: rec.role,
+        status: (rec.status === 'active' ? 'active' : 'inactive') as AccountStatus,
+        department: rec.department ?? '',
+        job_title: rec.job_title ?? '',
+        timezone: rec.timezone ?? 'Asia/Kolkata',
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+      };
+    });
+  }
+
   const { data, error } = await client
     .from('profiles')
     .select('*')
@@ -347,29 +492,89 @@ export async function updateTeamMemberProfile(
   userId: string,
   patch: Partial<{
     full_name: string;
-    role: UserRole;
+    role: UserRole | WorkspaceRole;
     status: AccountStatus;
     department: string;
     job_title: string;
   }>,
+  companyId?: string | null,
 ): Promise<Profile> {
   const client = requireSupabase();
-  const { data, error } = await client
-    .from('profiles')
-    .update(patch)
-    .eq('id', userId)
-    .select()
-    .single();
-  if (error) throw new Error(error.message);
-  return data as Profile;
+  const cid = resolveCompanyId(companyId);
+  const {
+    data: { user: authUser },
+  } = await client.auth.getUser();
+  const isSelf = authUser?.id === userId;
+
+  if (isSelf) {
+    const hasOwnProfilePatch =
+      patch.full_name !== undefined ||
+      patch.department !== undefined ||
+      patch.job_title !== undefined;
+
+    let selfProfile: Profile | null = null;
+    if (hasOwnProfilePatch) {
+      const { data: updatedSelf, error: selfErr } = await client.rpc('update_my_profile', {
+        p_full_name: patch.full_name ?? null,
+        p_department: patch.department ?? null,
+        p_job_title: patch.job_title ?? null,
+        p_timezone: null,
+        p_company_id: cid,
+      });
+      if (selfErr) throw new Error(selfErr.message);
+      selfProfile = updatedSelf as Profile;
+    }
+
+    if (cid && (patch.role !== undefined || patch.status !== undefined)) {
+      const { error: memErr } = await client.rpc('update_company_membership', {
+        p_company_id: cid,
+        p_target_user_id: userId,
+        p_role: patch.role ?? null,
+        p_status: patch.status ?? null,
+        p_department: patch.department ?? null,
+        p_job_title: patch.job_title ?? null,
+      });
+      if (memErr) throw new Error(memErr.message);
+    }
+
+    if (cid) {
+      const team = await fetchTeamProfiles(cid);
+      const found = team.find((m) => m.id === userId);
+      if (found) return found;
+    }
+    if (selfProfile) return selfProfile;
+  }
+
+  if (!cid) {
+    throw new Error('Active workspace is required to update another team member.');
+  }
+
+  const { error: memErr } = await client.rpc('update_company_membership', {
+    p_company_id: cid,
+    p_target_user_id: userId,
+    p_role: patch.role ?? null,
+    p_status: patch.status ?? null,
+    p_department: patch.department ?? null,
+    p_job_title: patch.job_title ?? null,
+  });
+  if (memErr) throw new Error(memErr.message);
+
+  const team = await fetchTeamProfiles(cid);
+  const updated = team.find((m) => m.id === userId);
+  if (!updated) {
+    throw new Error('Updated team member record could not be loaded.');
+  }
+  return updated;
 }
 
-export async function fetchInvitations(): Promise<Invitation[]> {
+export async function fetchInvitations(companyId?: string | null): Promise<Invitation[]> {
   const client = requireSupabase();
-  const { data, error } = await client
-    .from('invitations')
-    .select('*')
-    .order('created_at', { ascending: false });
+  const cid = resolveCompanyId(companyId);
+  let query = client.from('invitations').select('*').order('created_at', { ascending: false });
+  if (cid) {
+    query = query.eq('company_id', cid);
+  }
+  const { data, error } = await query;
   if (error) throw new Error(error.message);
   return (data ?? []) as Invitation[];
 }
@@ -381,73 +586,94 @@ export interface InviteResult {
   note?: string;
 }
 
+async function extractFunctionError(
+  err: unknown,
+): Promise<{ message: string; isUnavailable: boolean }> {
+  const fnErr = err as { name?: string; message?: string; context?: Response } | null;
+  if (fnErr?.name === 'FunctionsFetchError' || fnErr?.name === 'FunctionsRelayError') {
+    return { message: fnErr.message ?? 'Edge Function unreachable', isUnavailable: true };
+  }
+  if (fnErr?.context && typeof fnErr.context.json === 'function') {
+    const status = fnErr.context.status;
+    try {
+      const body = (await fnErr.context.clone().json()) as { error?: string };
+      if (body?.error) {
+        return { message: body.error, isUnavailable: status === 404 };
+      }
+    } catch {
+      // Ignore non-JSON body
+    }
+    if (status === 404) {
+      return { message: 'invite-member Edge Function is not deployed.', isUnavailable: true };
+    }
+    return { message: fnErr.message ?? `Edge Function failed (HTTP ${status}).`, isUnavailable: false };
+  }
+  return { message: fnErr instanceof Error ? fnErr.message : 'Invitation request failed.', isUnavailable: false };
+}
+
 export async function inviteTeamMember(payload: {
+  company_id?: string | null;
   email: string;
   full_name: string;
-  role: UserRole;
+  role: UserRole | WorkspaceRole;
   department: string;
   job_title: string;
   invited_by: string;
 }): Promise<InviteResult> {
   const client = requireSupabase();
+  const cid = resolveCompanyId(payload.company_id);
+  if (!cid) {
+    throw new Error('No active workspace selected.');
+  }
+
   const email = payload.email.trim().toLowerCase();
   const redirectTo = `${window.location.origin}/reset-password?mode=invite`;
 
-  // 1. Try Supabase Edge Function (sends Supabase Auth invite email via Service Role)
-  try {
-    const { data, error } = await client.functions.invoke('invite-member', {
-      body: {
-        email,
-        full_name: payload.full_name,
-        role: payload.role,
-        department: payload.department,
-        job_title: payload.job_title,
-        redirect_to: redirectTo,
-      },
-    });
+  // 1. Call Supabase Edge Function (authorizes via company_memberships and dispatches email)
+  const { data, error } = await client.functions.invoke('invite-member', {
+    body: {
+      company_id: cid,
+      email,
+      full_name: payload.full_name,
+      role: payload.role,
+      department: payload.department,
+      job_title: payload.job_title,
+      redirect_to: redirectTo,
+    },
+  });
 
-    if (!error && data?.invitation) {
-      const inv = data.invitation as Invitation;
-      return {
-        invitation: inv,
-        emailSent: Boolean(data.email_sent),
-        inviteLink: `${window.location.origin}/signup?invite=${inv.token}`,
-        note: data.warning as string | undefined,
-      };
+  if (!error) {
+    if (data?.error) {
+      throw new Error(String(data.error));
     }
-
-    if (error && (error as { context?: { status?: number } }).context?.status === 403) {
-      throw new Error('Only active admins can invite team members.');
+    if (!data?.invitation) {
+      throw new Error('Invitation service returned an unexpected response.');
     }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('Only active admins')) {
-      throw err;
-    }
-    // Edge function may not be deployed yet; fallback to direct invitation record
+    const inv = data.invitation as Invitation;
+    return {
+      invitation: inv,
+      emailSent: Boolean(data.email_sent),
+      inviteLink: `${window.location.origin}/signup?invite=${inv.token}`,
+      note: data.warning as string | undefined,
+    };
   }
 
-  // 2. Fallback: create invitation record directly via Admin RLS so admin gets an invite link
-  await client
-    .from('invitations')
-    .update({ status: 'revoked' })
-    .ilike('email', email)
-    .eq('status', 'pending');
+  const parsedError = await extractFunctionError(error);
+  if (!parsedError.isUnavailable) {
+    throw new Error(parsedError.message);
+  }
 
-  const { data: inv, error: insertError } = await client
-    .from('invitations')
-    .insert({
-      email,
-      full_name: payload.full_name.trim(),
-      role: payload.role,
-      department: payload.department.trim(),
-      job_title: payload.job_title.trim(),
-      invited_by: payload.invited_by,
-      status: 'pending',
-    })
-    .select()
-    .single();
+  // 2. Only if the Edge Function is not deployed yet, create invitation via controlled RPC
+  const { data: inv, error: rpcError } = await client.rpc('create_company_invitation', {
+    p_company_id: cid,
+    p_email: email,
+    p_full_name: payload.full_name.trim(),
+    p_role: payload.role,
+    p_department: payload.department.trim(),
+    p_job_title: payload.job_title.trim(),
+  });
 
-  if (insertError) throw new Error(insertError.message);
+  if (rpcError) throw new Error(rpcError.message);
   const invitation = inv as Invitation;
 
   return {
@@ -460,10 +686,9 @@ export async function inviteTeamMember(payload: {
 
 export async function revokeInvitation(invitationId: string): Promise<void> {
   const client = requireSupabase();
-  const { error } = await client
-    .from('invitations')
-    .update({ status: 'revoked' })
-    .eq('id', invitationId);
+  const { error } = await client.rpc('revoke_company_invitation', {
+    p_invitation_id: invitationId,
+  });
   if (error) throw new Error(error.message);
 }
 

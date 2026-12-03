@@ -1,2 +1,7 @@
+project_id = "tymvex"
+
+[db]
+major_version = 17
+
 [functions.invite-member]
 verify_jwt = false

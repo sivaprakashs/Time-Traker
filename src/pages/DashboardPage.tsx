@@ -48,7 +48,7 @@ import {
 import type { TeamDashboardSummary, TimeEntryWithRelations } from '@/types/database';
 
 export function DashboardPage() {
-  const { user, profile, getServerNowMs } = useAuth();
+  const { user, profile, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
   const { activeTimer, elapsedSeconds } = useTimer();
 
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
@@ -56,7 +56,7 @@ export function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = isCompanyAdmin;
   const todayIST = getISTDateString();
   const weekBounds = useMemo(() => getISTWeekBounds(todayIST), [todayIST]);
   const monthBounds = useMemo(() => getISTMonthBounds(todayIST), [todayIST]);
@@ -72,12 +72,13 @@ export function DashboardPage() {
 
       const [entriesData, summaryData] = await Promise.all([
         fetchTimeEntries({
+          companyId: activeCompanyId,
           userId: isAdmin ? undefined : user.id,
           startDate: fetchStart,
           endDate: fetchEnd,
           includeActive: true,
         }),
-        isAdmin ? fetchTeamDashboardSummary() : Promise.resolve(null),
+        isAdmin ? fetchTeamDashboardSummary(activeCompanyId) : Promise.resolve(null),
       ]);
 
       setEntries(entriesData);
@@ -87,7 +88,7 @@ export function DashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, monthBounds.end, monthBounds.start, profile, user, weekBounds.end, weekBounds.start]);
+  }, [activeCompanyId, isAdmin, monthBounds.end, monthBounds.start, profile, user, weekBounds.end, weekBounds.start]);
 
   useEffect(() => {
     void loadDashboard();

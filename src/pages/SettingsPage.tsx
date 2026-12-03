@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
 export function SettingsPage() {
-  const { user, profile, refreshProfile, updatePassword } = useAuth();
+  const { user, profile, activeCompanyId, activeRole, refreshProfile, updatePassword } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const { toast } = useToast();
 
@@ -37,11 +37,15 @@ export function SettingsPage() {
     if (!user) return;
     setSavingProfile(true);
     try {
-      await updateTeamMemberProfile(user.id, {
-        full_name: fullName.trim(),
-        department: department.trim(),
-        job_title: jobTitle.trim(),
-      });
+      await updateTeamMemberProfile(
+        user.id,
+        {
+          full_name: fullName.trim(),
+          department: department.trim(),
+          job_title: jobTitle.trim(),
+        },
+        activeCompanyId,
+      );
       await refreshProfile();
       toast({ title: 'Profile updated', variant: 'success' });
     } catch (err) {
@@ -101,7 +105,7 @@ export function SettingsPage() {
               </CardDescription>
             </div>
             <Badge variant="default" className="capitalize">
-              {profile?.role || 'employee'}
+              {(activeRole || profile?.role || 'employee').replace('_', ' ')}
             </Badge>
           </div>
         </CardHeader>

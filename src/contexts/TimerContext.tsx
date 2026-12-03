@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/lib/supabase';
+import { TIME_ENTRY_SELECT } from '@/services/api';
 import { computeEffectiveSeconds } from '@/lib/timezone';
 import type { TimeEntryWithRelations } from '@/types/database';
 
@@ -31,34 +32,39 @@ interface TimerContextValue {
 
 const TimerContext = createContext<TimerContextValue | null>(null);
 
-const TIMER_SELECT = `
-  *,
-  project:projects(id, name, code, color),
-  task:tasks(id, title, status),
-  profile:profiles(id, full_name, email, department, role)
-`;
+const TIMER_SELECT = TIME_ENTRY_SELECT;
 
 export function TimerProvider({ children }: { children: React.ReactNode }) {
-  const { user, profile, getServerNowMs } = useAuth();
+  const { user, profile, activeCompanyId, activeWorkspace, getServerNowMs } = useAuth();
   const [activeTimer, setActiveTimer] = useState<TimeEntryWithRelations | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(false);
   const [mutating, setMutating] = useState<boolean>(false);
 
+  const isMemberActive = activeWorkspace
+    ? activeWorkspace.status === 'active'
+    : profile?.status === 'active';
+
   const fetchActiveTimer = useCallback(async () => {
-    if (!supabase || !user || profile?.status !== 'active') {
+    if (!supabase || !user || !isMemberActive) {
       setActiveTimer(null);
       setElapsedSeconds(0);
       return;
     }
     setLoading(true);
     try {
-      const { data, error } = await supabase
+      let query = supabase
         .from('time_entries')
         .select(TIMER_SELECT)
         .eq('user_id', user.id)
-        .in('status', ['running', 'paused'])
-        .maybeSingle();
+        .is('deleted_at', null)
+        .in('status', ['running', 'paused']);
+
+      if (activeCompanyId) {
+        query = query.eq('company_id', activeCompanyId);
+      }
+
+      const { data, error } = await query.maybeSingle();
 
       if (error) {
         console.error('Failed to fetch active timer:', error.message);
@@ -71,7 +77,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setLoading(false);
     }
-  }, [getServerNowMs, profile?.status, user]);
+  }, [activeCompanyId, getServerNowMs, isMemberActive, user]);
 
   useEffect(() => {
     void fetchActiveTimer();
@@ -159,6 +165,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
         p_project_id: projectId,
         p_task_id: taskId || null,
         p_description: description,
+        p_company_id: activeCompanyId,
       });
       if (error) throw new Error(error.message);
       const hydrated = await hydrateEntryById((data as { id: string }).id);
@@ -234,14 +241,16 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     task_id?: string | null;
   }) => {
     if (!supabase || !activeTimer) return;
-    const { data, error } = await supabase
-      .from('time_entries')
-      .update(patch)
-      .eq('id', activeTimer.id)
-      .select(TIMER_SELECT)
-      .single();
+    const { data, error } = await supabase.rpc('update_time_entry', {
+      p_entry_id: activeTimer.id,
+      p_project_id: patch.project_id ?? null,
+      p_task_id: patch.task_id || null,
+      p_set_task_null: patch.task_id === null,
+      p_description: patch.description ?? null,
+    });
     if (error) throw new Error(error.message);
-    setActiveTimer(data as TimeEntryWithRelations);
+    const hydrated = await hydrateEntryById((data as { id: string }).id);
+    setActiveTimer(hydrated);
   };
 
   return (

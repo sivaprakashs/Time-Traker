@@ -72,7 +72,12 @@ export function SignupPage() {
     }
 
     setSubmitting(true);
-    const result = await signUp({ email, password, fullName });
+    const result = await signUp({
+      email,
+      password,
+      fullName,
+      inviteToken: inviteToken ?? undefined,
+    });
     setSubmitting(false);
 
     if (result.error) {
@@ -87,7 +92,7 @@ export function SignupPage() {
 
   const handleResend = async () => {
     setResendInfo(null);
-    const { error: err } = await resendVerification(email);
+    const { error: err } = await resendVerification(email, inviteToken ?? undefined);
     if (err) {
       setError(err);
     } else {
