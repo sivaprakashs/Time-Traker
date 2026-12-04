@@ -1,4 +1,13 @@
-import type { BreakCategory, BreakSession, TimeEntry } from '@/types/database';
+import { formatDurationHuman } from '@/lib/timezone';
+import type {
+  BreakCategory,
+  BreakSession,
+  TimeEntry,
+  TimeEntryWithRelations,
+} from '@/types/database';
+
+export const ADHOC_PROJECT_KEY = '__adhoc__';
+export const ADHOC_PROJECT_LABEL = 'Ad-hoc / No Project';
 
 export const STOP_BLOCKED_BY_BREAK_MESSAGE =
   'Please end your active break before stopping this work session.';
@@ -206,4 +215,240 @@ export async function invokeEndBreakRpc(
   }
 
   throw new Error('No active break session found for this work session.');
+}
+
+export interface BreakCategoryBreakdown {
+  category: BreakCategory;
+  label: string;
+  seconds: number;
+  count: number;
+  hasActive: boolean;
+}
+
+export interface EntryBreakSummary {
+  totalSeconds: number;
+  breakCount: number;
+  hasActiveBreak: boolean;
+  hasFallbackOnly: boolean;
+  unattributedSeconds: number;
+  sessions: BreakSession[];
+  categories: BreakCategoryBreakdown[];
+}
+
+export interface EntriesBreakSummary {
+  totalSeconds: number;
+  breakCount: number;
+  entriesWithBreaks: number;
+  hasActiveBreak: boolean;
+  unattributedSeconds: number;
+  byEntryId: Map<string, EntryBreakSummary>;
+  byUserId: Map<string, { seconds: number; breakCount: number }>;
+  byProjectId: Map<string, { seconds: number; breakCount: number }>;
+  byCategory: BreakCategoryBreakdown[];
+}
+
+/**
+ * Returns a consistent grouping key for project-wise aggregations, mapping null project_id to ADHOC_PROJECT_KEY.
+ */
+export function getProjectGroupingKey(projectId: string | null | undefined): string {
+  return projectId || ADHOC_PROJECT_KEY;
+}
+
+/**
+ * Returns a consistent display label for assigned projects and ad-hoc work entries.
+ */
+export function getEntryProjectLabel(
+  entry: Pick<TimeEntryWithRelations, 'project_id' | 'project'>,
+): string {
+  if (entry.project?.name) return entry.project.name;
+  return entry.project_id === null ? ADHOC_PROJECT_LABEL : 'Project';
+}
+
+function normalizeBreakCategory(category: string | null | undefined): BreakCategory {
+  if (category && category in BREAK_CATEGORY_LABELS) {
+    return category as BreakCategory;
+  }
+  return 'other';
+}
+
+/**
+ * Summarizes all non-deleted break_sessions on a work entry without double-counting entry.break_seconds.
+ * When session rows are absent, safely falls back to entry.break_seconds as unattributed break time.
+ */
+export function summarizeEntryBreaks(
+  entry: Pick<TimeEntryWithRelations, 'id' | 'break_seconds' | 'break_sessions'>,
+  serverNowMs: number = Date.now(),
+): EntryBreakSummary {
+  const seenSessionIds = new Set<string>();
+  const sessions: BreakSession[] = [];
+
+  for (const session of entry.break_sessions ?? []) {
+    if (session.deleted_at !== null) continue;
+    if (seenSessionIds.has(session.id)) continue;
+    seenSessionIds.add(session.id);
+    sessions.push(session);
+  }
+
+  sessions.sort((a, b) => a.started_at.localeCompare(b.started_at));
+
+  const categoryMap = new Map<
+    BreakCategory,
+    { seconds: number; count: number; hasActive: boolean }
+  >();
+  let closedSessionsSeconds = 0;
+  let activeSessionsSeconds = 0;
+  let hasActiveBreak = false;
+
+  for (const session of sessions) {
+    const sec = computeBreakElapsedSeconds(session, serverNowMs);
+    const isActive = session.ended_at === null;
+    if (isActive) {
+      activeSessionsSeconds += sec;
+      hasActiveBreak = true;
+    } else {
+      closedSessionsSeconds += sec;
+    }
+
+    const cat = normalizeBreakCategory(session.category);
+    const current = categoryMap.get(cat) ?? { seconds: 0, count: 0, hasActive: false };
+    current.seconds += sec;
+    current.count += 1;
+    if (isActive) current.hasActive = true;
+    categoryMap.set(cat, current);
+  }
+
+  const recordedBreakSeconds = Math.max(0, entry.break_seconds ?? 0);
+  // time_entries.break_seconds holds the sum of closed breaks; only add excess if session rows are missing/legacy.
+  const unattributedSeconds = Math.max(0, recordedBreakSeconds - closedSessionsSeconds);
+  const totalSeconds = closedSessionsSeconds + activeSessionsSeconds + unattributedSeconds;
+
+  const categories: BreakCategoryBreakdown[] = [];
+  for (const option of BREAK_CATEGORY_OPTIONS) {
+    const stat = categoryMap.get(option.value);
+    if (!stat) continue;
+    categories.push({
+      category: option.value,
+      label: option.label,
+      seconds: stat.seconds,
+      count: stat.count,
+      hasActive: stat.hasActive,
+    });
+  }
+
+  return {
+    totalSeconds,
+    breakCount: sessions.length,
+    hasActiveBreak,
+    hasFallbackOnly: sessions.length === 0 && recordedBreakSeconds > 0,
+    unattributedSeconds,
+    sessions,
+    categories,
+  };
+}
+
+/**
+ * Aggregates break totals across a list of time entries by entry, user, project, and BreakCategory.
+ */
+export function summarizeEntriesBreaks(
+  entries: ReadonlyArray<
+    Pick<TimeEntryWithRelations, 'id' | 'user_id' | 'project_id' | 'break_seconds' | 'break_sessions'>
+  >,
+  serverNowMs: number = Date.now(),
+): EntriesBreakSummary {
+  const byEntryId = new Map<string, EntryBreakSummary>();
+  const byUserId = new Map<string, { seconds: number; breakCount: number }>();
+  const byProjectId = new Map<string, { seconds: number; breakCount: number }>();
+  const categoryTotals = new Map<
+    BreakCategory,
+    { seconds: number; count: number; hasActive: boolean }
+  >();
+
+  for (const option of BREAK_CATEGORY_OPTIONS) {
+    categoryTotals.set(option.value, { seconds: 0, count: 0, hasActive: false });
+  }
+
+  let totalSeconds = 0;
+  let breakCount = 0;
+  let entriesWithBreaks = 0;
+  let hasActiveBreak = false;
+  let unattributedSeconds = 0;
+
+  for (const entry of entries) {
+    const summary = summarizeEntryBreaks(entry, serverNowMs);
+    byEntryId.set(entry.id, summary);
+
+    if (summary.totalSeconds > 0 || summary.breakCount > 0) {
+      entriesWithBreaks += 1;
+    }
+
+    totalSeconds += summary.totalSeconds;
+    breakCount += summary.breakCount;
+    unattributedSeconds += summary.unattributedSeconds;
+    if (summary.hasActiveBreak) hasActiveBreak = true;
+
+    const userStat = byUserId.get(entry.user_id) ?? { seconds: 0, breakCount: 0 };
+    userStat.seconds += summary.totalSeconds;
+    userStat.breakCount += summary.breakCount;
+    byUserId.set(entry.user_id, userStat);
+
+    const projectKey = getProjectGroupingKey(entry.project_id);
+    const projectStat = byProjectId.get(projectKey) ?? { seconds: 0, breakCount: 0 };
+    projectStat.seconds += summary.totalSeconds;
+    projectStat.breakCount += summary.breakCount;
+    byProjectId.set(projectKey, projectStat);
+
+    for (const cat of summary.categories) {
+      const target = categoryTotals.get(cat.category);
+      if (!target) continue;
+      target.seconds += cat.seconds;
+      target.count += cat.count;
+      if (cat.hasActive) target.hasActive = true;
+    }
+  }
+
+  const byCategory: BreakCategoryBreakdown[] = BREAK_CATEGORY_OPTIONS.map((option) => {
+    const stat = categoryTotals.get(option.value)!;
+    return {
+      category: option.value,
+      label: option.label,
+      seconds: stat.seconds,
+      count: stat.count,
+      hasActive: stat.hasActive,
+    };
+  });
+
+  return {
+    totalSeconds,
+    breakCount,
+    entriesWithBreaks,
+    hasActiveBreak,
+    unattributedSeconds,
+    byEntryId,
+    byUserId,
+    byProjectId,
+    byCategory,
+  };
+}
+
+/**
+ * Formats an entry's break categories cleanly for compact table cells and exports.
+ */
+export function formatBreakCategoriesSummary(
+  categories: ReadonlyArray<BreakCategoryBreakdown>,
+  unattributedSeconds: number = 0,
+): string {
+  const parts = categories.map((cat) => {
+    const countSuffix = cat.count > 1 ? ` (${cat.count})` : '';
+    return `${cat.label}${countSuffix}: ${formatDurationHuman(cat.seconds)}`;
+  });
+
+  if (unattributedSeconds > 0) {
+    parts.push(
+      categories.length > 0
+        ? `Unassigned: ${formatDurationHuman(unattributedSeconds)}`
+        : `Recorded (no category): ${formatDurationHuman(unattributedSeconds)}`,
+    );
+  }
+
+  return parts.join('; ');
 }

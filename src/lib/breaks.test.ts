@@ -1,20 +1,27 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ADHOC_PROJECT_KEY,
+  ADHOC_PROJECT_LABEL,
   BREAK_CATEGORY_OPTIONS,
   STOP_BLOCKED_BY_BREAK_MESSAGE,
   computeBreakElapsedSeconds,
   findActiveBreakSession,
+  formatBreakCategoriesSummary,
   formatBreakCategoryLabel,
+  getEntryProjectLabel,
+  getProjectGroupingKey,
   getTimerRealtimeBindings,
   invokeEndBreakRpc,
   invokeStartBreakRpc,
   isBreakBlockingStop,
   subscribeToTimerRealtime,
+  summarizeEntriesBreaks,
+  summarizeEntryBreaks,
   type RealtimeChannelLike,
   type RealtimeClientLike,
 } from '@/lib/breaks';
 import { computeEffectiveSeconds } from '@/lib/timezone';
-import type { BreakSession } from '@/types/database';
+import type { BreakSession, TimeEntryWithRelations } from '@/types/database';
 
 function makeBreak(overrides: Partial<BreakSession> = {}): BreakSession {
   return {
@@ -214,5 +221,177 @@ describe('Migration 004 break-tracking helpers, RPC guards, and Realtime sync', 
 
     cleanup();
     expect(removeChannel).toHaveBeenCalledWith(channel);
+  });
+
+  it('aggregates multiple and same-category breaks on an entry without double-counting entry.break_seconds', () => {
+    const entry: TimeEntryWithRelations = {
+      id: 'entry-multi',
+      user_id: 'user-1',
+      project_id: 'proj-1',
+      task_id: null,
+      description: 'Feature implementation',
+      status: 'completed',
+      entry_type: 'timer',
+      work_date: '2026-12-03',
+      started_at: '2026-12-03T04:00:00.000Z',
+      last_resumed_at: null,
+      ended_at: '2026-12-03T08:00:00.000Z',
+      accumulated_seconds: 12000,
+      duration_seconds: 12000,
+      break_seconds: 95,
+      created_at: '2026-12-03T04:00:00.000Z',
+      updated_at: '2026-12-03T08:00:00.000Z',
+      break_sessions: [
+        makeBreak({
+          id: 'b-1',
+          time_entry_id: 'entry-multi',
+          category: 'tea_coffee',
+          ended_at: '2026-12-03T05:00:25.000Z',
+          duration_seconds: 25,
+        }),
+        makeBreak({
+          id: 'b-2',
+          time_entry_id: 'entry-multi',
+          category: 'tea_coffee',
+          started_at: '2026-12-03T06:00:00.000Z',
+          ended_at: '2026-12-03T06:00:20.000Z',
+          duration_seconds: 20,
+        }),
+        makeBreak({
+          id: 'b-3',
+          time_entry_id: 'entry-multi',
+          category: 'lunch',
+          started_at: '2026-12-03T07:00:00.000Z',
+          ended_at: '2026-12-03T07:00:50.000Z',
+          duration_seconds: 50,
+        }),
+        makeBreak({
+          id: 'b-deleted',
+          time_entry_id: 'entry-multi',
+          category: 'personal',
+          ended_at: '2026-12-03T07:30:00.000Z',
+          duration_seconds: 300,
+          deleted_at: '2026-12-03T07:31:00.000Z',
+        }),
+      ],
+    };
+
+    const summary = summarizeEntryBreaks(entry);
+
+    expect(summary.totalSeconds).toBe(95);
+    expect(summary.breakCount).toBe(3);
+    expect(summary.hasActiveBreak).toBe(false);
+    expect(summary.hasFallbackOnly).toBe(false);
+    expect(summary.unattributedSeconds).toBe(0);
+    expect(summary.categories).toEqual([
+      { category: 'lunch', label: 'Lunch', seconds: 50, count: 1, hasActive: false },
+      { category: 'tea_coffee', label: 'Tea / Coffee', seconds: 45, count: 2, hasActive: false },
+    ]);
+    expect(formatBreakCategoriesSummary(summary.categories, summary.unattributedSeconds)).toBe(
+      'Lunch: 50s; Tea / Coffee (2): 45s',
+    );
+  });
+
+  it('includes live active breaks alongside closed breaks and supports legacy break_seconds fallback', () => {
+    const nowMs = new Date('2026-12-03T10:02:00.000Z').getTime();
+
+    const activeWorkEntry: TimeEntryWithRelations = {
+      id: 'entry-active',
+      user_id: 'user-1',
+      project_id: null,
+      task_id: null,
+      description: 'Ad-hoc triage',
+      status: 'paused',
+      entry_type: 'timer',
+      work_date: '2026-12-03',
+      started_at: '2026-12-03T09:00:00.000Z',
+      last_resumed_at: null,
+      ended_at: null,
+      accumulated_seconds: 3000,
+      duration_seconds: 0,
+      break_seconds: 40, // Closed break only; active 120s break must add cleanly once
+      created_at: '2026-12-03T09:00:00.000Z',
+      updated_at: '2026-12-03T10:00:00.000Z',
+      break_sessions: [
+        makeBreak({
+          id: 'b-closed',
+          time_entry_id: 'entry-active',
+          category: 'personal',
+          started_at: '2026-12-03T09:20:00.000Z',
+          ended_at: '2026-12-03T09:20:40.000Z',
+          duration_seconds: 40,
+        }),
+        makeBreak({
+          id: 'b-open',
+          time_entry_id: 'entry-active',
+          category: 'meeting',
+          started_at: '2026-12-03T10:00:00.000Z',
+          ended_at: null,
+          duration_seconds: 0,
+        }),
+      ],
+    };
+
+    const fallbackEntry: TimeEntryWithRelations = {
+      id: 'entry-fallback',
+      user_id: 'user-2',
+      project_id: 'proj-2',
+      task_id: null,
+      description: 'Legacy or unhydrated entry',
+      status: 'completed',
+      entry_type: 'timer',
+      work_date: '2026-12-02',
+      started_at: '2026-12-02T09:00:00.000Z',
+      last_resumed_at: null,
+      ended_at: '2026-12-02T11:00:00.000Z',
+      accumulated_seconds: 7000,
+      duration_seconds: 7000,
+      break_seconds: 48,
+      created_at: '2026-12-02T09:00:00.000Z',
+      updated_at: '2026-12-02T11:00:00.000Z',
+    };
+
+    const zeroBreakLegacyEntry: TimeEntryWithRelations = {
+      ...fallbackEntry,
+      id: 'entry-zero',
+      break_seconds: 0,
+      break_sessions: [],
+    };
+
+    const activeSummary = summarizeEntryBreaks(activeWorkEntry, nowMs);
+    expect(activeSummary.totalSeconds).toBe(160);
+    expect(activeSummary.breakCount).toBe(2);
+    expect(activeSummary.hasActiveBreak).toBe(true);
+    expect(activeSummary.unattributedSeconds).toBe(0);
+
+    const fallbackSummary = summarizeEntryBreaks(fallbackEntry, nowMs);
+    expect(fallbackSummary.totalSeconds).toBe(48);
+    expect(fallbackSummary.hasFallbackOnly).toBe(true);
+    expect(fallbackSummary.unattributedSeconds).toBe(48);
+    expect(formatBreakCategoriesSummary(fallbackSummary.categories, fallbackSummary.unattributedSeconds)).toBe(
+      'Recorded (no category): 48s',
+    );
+
+    const aggregate = summarizeEntriesBreaks(
+      [activeWorkEntry, fallbackEntry, zeroBreakLegacyEntry],
+      nowMs,
+    );
+    expect(aggregate.totalSeconds).toBe(208);
+    expect(aggregate.breakCount).toBe(2);
+    expect(aggregate.entriesWithBreaks).toBe(2);
+    expect(aggregate.hasActiveBreak).toBe(true);
+    expect(aggregate.unattributedSeconds).toBe(48);
+    expect(aggregate.byUserId.get('user-1')).toEqual({ seconds: 160, breakCount: 2 });
+    expect(aggregate.byUserId.get('user-2')).toEqual({ seconds: 48, breakCount: 0 });
+    expect(getProjectGroupingKey(activeWorkEntry.project_id)).toBe(ADHOC_PROJECT_KEY);
+    expect(getEntryProjectLabel(activeWorkEntry)).toBe(ADHOC_PROJECT_LABEL);
+    expect(aggregate.byProjectId.get(ADHOC_PROJECT_KEY)).toEqual({ seconds: 160, breakCount: 2 });
+    expect(aggregate.byCategory.find((c) => c.category === 'meeting')).toEqual({
+      category: 'meeting',
+      label: 'Meeting',
+      seconds: 120,
+      count: 1,
+      hasActive: true,
+    });
   });
 });

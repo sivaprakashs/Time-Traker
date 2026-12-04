@@ -18,8 +18,10 @@ vi.mock('@/lib/supabase', () => ({
 
 import {
   TIME_ENTRY_SELECT,
+  attachBreakSessionsToEntries,
   endBreakSession,
   fetchActiveBreakSession,
+  fetchBreakSessionsForEntries,
   fetchBreakSessionsForEntry,
   fetchTimeEntries,
   startBreakSession,
@@ -145,5 +147,134 @@ describe('time_entries PostgREST profile relationship embedding', () => {
       p_break_id: activeBreak.id,
     });
     expect(ended).toEqual(resumedEntry);
+  });
+
+  it('fetches break_sessions in batches and hydrates entries preserving non-break rows', async () => {
+    const entryIds = Array.from({ length: 205 }, (_, idx) => `entry-${idx}`);
+    const sessionA = {
+      id: 'brk-1',
+      time_entry_id: 'entry-0',
+      category: 'lunch',
+      started_at: '2026-12-03T07:00:00.000Z',
+      ended_at: '2026-12-03T07:30:00.000Z',
+      duration_seconds: 1800,
+      deleted_at: null,
+    };
+    const sessionB = {
+      id: 'brk-2',
+      time_entry_id: 'entry-0',
+      category: 'tea_coffee',
+      started_at: '2026-12-03T10:00:00.000Z',
+      ended_at: '2026-12-03T10:05:00.000Z',
+      duration_seconds: 300,
+      deleted_at: null,
+    };
+
+    const inCalls: string[][] = [];
+    const buildBatchChain = (result: unknown[]) => {
+      const chain = {
+        in: (_col: string, chunk: string[]) => {
+          inCalls.push(chunk);
+          return chain;
+        },
+        is: () => chain,
+        eq: () => chain,
+        order: () => chain,
+        then: (onFulfilled: (value: { data: unknown[]; error: null }) => unknown) =>
+          Promise.resolve({ data: result, error: null }).then(onFulfilled),
+      };
+      return chain;
+    };
+
+    mockSelect
+      .mockReturnValueOnce(buildBatchChain([sessionA, sessionB]))
+      .mockReturnValueOnce(buildBatchChain([]));
+
+    const sessions = await fetchBreakSessionsForEntries(entryIds);
+    expect(inCalls).toHaveLength(2);
+    expect(inCalls[0]).toHaveLength(200);
+    expect(inCalls[1]).toHaveLength(5);
+    expect(sessions).toEqual([sessionA, sessionB]);
+
+    mockSelect.mockReturnValueOnce(buildBatchChain([sessionA, sessionB]));
+    const hydrated = await attachBreakSessionsToEntries([
+      {
+        id: 'entry-0',
+        user_id: 'u1',
+        project_id: 'p1',
+        task_id: null,
+        description: 'Work',
+        status: 'completed',
+        entry_type: 'timer',
+        work_date: '2026-12-03',
+        started_at: '2026-12-03T06:00:00.000Z',
+        last_resumed_at: null,
+        ended_at: '2026-12-03T11:00:00.000Z',
+        accumulated_seconds: 15900,
+        duration_seconds: 15900,
+        break_seconds: 2100,
+        created_at: '2026-12-03T06:00:00.000Z',
+        updated_at: '2026-12-03T11:00:00.000Z',
+      },
+      {
+        id: 'entry-empty',
+        user_id: 'u1',
+        project_id: null,
+        task_id: null,
+        description: 'Ad-hoc task',
+        status: 'completed',
+        entry_type: 'manual',
+        work_date: '2026-12-03',
+        started_at: '2026-12-03T12:00:00.000Z',
+        last_resumed_at: null,
+        ended_at: '2026-12-03T13:00:00.000Z',
+        accumulated_seconds: 3600,
+        duration_seconds: 3600,
+        break_seconds: 0,
+        created_at: '2026-12-03T12:00:00.000Z',
+        updated_at: '2026-12-03T13:00:00.000Z',
+      },
+    ]);
+
+    expect(hydrated[0].break_sessions).toEqual([sessionA, sessionB]);
+    expect(hydrated[1].break_sessions).toEqual([]);
+  });
+
+  it('applies startDate, endDate, and includeActive filters cleanly in fetchTimeEntries', async () => {
+    const gteCalls: Array<[string, string]> = [];
+    const lteCalls: Array<[string, string]> = [];
+    const eqCalls: Array<[string, unknown]> = [];
+
+    const chain = {
+      is: () => chain,
+      order: () => chain,
+      eq: (col: string, val: unknown) => {
+        eqCalls.push([col, val]);
+        return chain;
+      },
+      gte: (col: string, val: string) => {
+        gteCalls.push([col, val]);
+        return chain;
+      },
+      lte: (col: string, val: string) => {
+        lteCalls.push([col, val]);
+        return chain;
+      },
+      limit: () => chain,
+      then: (onFulfilled: (value: { data: unknown[]; error: null }) => unknown) =>
+        Promise.resolve({ data: [], error: null }).then(onFulfilled),
+    };
+    mockSelect.mockReturnValueOnce(chain);
+
+    await fetchTimeEntries({
+      companyId: '11111111-1111-4111-8111-111111111111',
+      startDate: '2026-12-01',
+      endDate: '2026-12-07',
+      includeActive: true,
+    });
+
+    expect(gteCalls).toEqual([['work_date', '2026-12-01']]);
+    expect(lteCalls).toEqual([['work_date', '2026-12-07']]);
+    expect(eqCalls).toEqual([['company_id', '11111111-1111-4111-8111-111111111111']]);
   });
 });

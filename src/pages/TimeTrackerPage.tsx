@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CalendarPlus,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Coffee,
   Edit2,
@@ -17,8 +19,11 @@ import {
   BREAK_CATEGORY_OPTIONS,
   STOP_BLOCKED_BY_BREAK_MESSAGE,
   formatBreakCategoryLabel,
+  getEntryProjectLabel,
+  summarizeEntriesBreaks,
 } from '@/lib/breaks';
 import {
+  attachBreakSessionsToEntries,
   deleteTimeEntry,
   fetchProjectsBundle,
   fetchTimeEntries,
@@ -78,6 +83,7 @@ export function TimeTrackerPage() {
   // Manual / edit entry dialog
   const [entryDialogOpen, setEntryDialogOpen] = useState(false);
   const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
+  const [expandedBreakIds, setExpandedBreakIds] = useState<Record<string, boolean>>({});
 
   const loadData = useCallback(async () => {
     if (!user) return;
@@ -95,7 +101,14 @@ export function TimeTrackerPage() {
       const activeProjects = bundle.projects.filter((p) => p.status === 'active');
       setProjects(activeProjects);
       setTasks(bundle.tasks);
-      setEntries(myEntries);
+
+      let hydratedEntries = myEntries;
+      try {
+        hydratedEntries = await attachBreakSessionsToEntries(myEntries, activeCompanyId);
+      } catch {
+        // Safely retain entry.break_seconds fallback if break_sessions cannot be queried
+      }
+      setEntries(hydratedEntries);
 
       if (activeProjects.length > 0) {
         setSelectedProjectId((prev) => prev || activeProjects[0].id);
@@ -199,7 +212,7 @@ export function TimeTrackerPage() {
     try {
       await stopTimer({
         description,
-        projectId: selectedProjectId || activeTimer.project_id,
+        projectId: selectedProjectId || activeTimer.project_id || undefined,
         taskId: selectedTaskId === NONE_TASK_VALUE ? null : selectedTaskId,
       });
       setDescription('');
@@ -252,6 +265,20 @@ export function TimeTrackerPage() {
     }
   };
 
+  const nowMs = getServerNowMs();
+
+  const historyBreakSummary = useMemo(
+    () => summarizeEntriesBreaks(entries, nowMs),
+    [entries, nowMs],
+  );
+
+  const toggleBreakDetails = (entryId: string) => {
+    setExpandedBreakIds((prev) => ({
+      ...prev,
+      [entryId]: !prev[entryId],
+    }));
+  };
+
   // Group completed entries by IST work_date
   const groupedEntries = useMemo(() => {
     const groups = new Map<string, TimeEntryWithRelations[]>();
@@ -262,8 +289,6 @@ export function TimeTrackerPage() {
     }
     return Array.from(groups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
   }, [entries]);
-
-  const nowMs = getServerNowMs();
 
   return (
     <div className="space-y-6">
@@ -552,6 +577,10 @@ export function TimeTrackerPage() {
               (acc, item) => acc + computeEffectiveSeconds(item, nowMs),
               0,
             );
+            const dayBreakSec = dayEntries.reduce(
+              (acc, item) => acc + (historyBreakSummary.byEntryId.get(item.id)?.totalSeconds ?? 0),
+              0,
+            );
             return (
               <Card key={dateStr}>
                 <div className="flex items-center justify-between border-b border-border bg-muted/30 px-4 py-2.5">
@@ -564,16 +593,34 @@ export function TimeTrackerPage() {
                     })}
                   </span>
                   <span className="font-mono text-xs font-semibold tabular-nums text-muted-foreground">
-                    Total: {formatDurationHuman(dayTotalSec)} ({formatDurationHMS(dayTotalSec)})
+                    Net: {formatDurationHuman(dayTotalSec)} ({formatDurationHMS(dayTotalSec)})
+                    {dayBreakSec > 0 && <> · Break: {formatDurationHuman(dayBreakSec)}</>}
                   </span>
                 </div>
                 <div className="divide-y divide-border">
                   {dayEntries.map((entry) => {
                     const secs = computeEffectiveSeconds(entry, nowMs);
+                    const entryBreak = historyBreakSummary.byEntryId.get(entry.id);
+                    const hasBreaks =
+                      Boolean(entryBreak) &&
+                      (entryBreak!.totalSeconds > 0 || entryBreak!.breakCount > 0);
+                    const isExpanded = Boolean(expandedBreakIds[entry.id]);
+                    const breakTooltip =
+                      entryBreak && entryBreak.sessions.length > 0
+                        ? entryBreak.sessions
+                            .map((b) => {
+                              const label = formatBreakCategoryLabel(b.category);
+                              const span = `${formatISTTime(b.started_at)} – ${formatISTTime(b.ended_at)}`;
+                              const dur = formatDurationHuman(b.duration_seconds || 0);
+                              return `${label}: ${span} (${dur})`;
+                            })
+                            .join('\n')
+                        : undefined;
+
                     return (
                       <div
                         key={entry.id}
-                        className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+                        className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-start sm:justify-between"
                       >
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -582,7 +629,7 @@ export function TimeTrackerPage() {
                               style={{ backgroundColor: entry.project?.color || '#4f46e5' }}
                             />
                             <span className="text-sm font-medium">
-                              {entry.project?.name || 'Project'}
+                              {getEntryProjectLabel(entry)}
                             </span>
                             {entry.task && (
                               <Badge variant="outline" className="text-[11px]">
@@ -598,6 +645,71 @@ export function TimeTrackerPage() {
                           <p className="text-sm text-muted-foreground truncate">
                             {entry.description || 'No description provided'}
                           </p>
+                          {hasBreaks && entryBreak && (
+                            <div className="space-y-1.5 pt-0.5">
+                              <div
+                                className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                                title={breakTooltip}
+                              >
+                                {entryBreak.categories.map((cat) => (
+                                  <span
+                                    key={cat.category}
+                                    className="inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50/80 px-1.5 py-0.5 text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300"
+                                  >
+                                    <Coffee className="h-2.5 w-2.5 shrink-0" />
+                                    <span>
+                                      {cat.label}
+                                      {cat.count > 1 ? ` (${cat.count})` : ''}:{' '}
+                                      {formatDurationHuman(cat.seconds)}
+                                    </span>
+                                  </span>
+                                ))}
+                                {entryBreak.unattributedSeconds > 0 && (
+                                  <span className="inline-flex items-center gap-1 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-muted-foreground">
+                                    <Coffee className="h-2.5 w-2.5 shrink-0" />
+                                    <span>
+                                      {entryBreak.categories.length > 0
+                                        ? `Unassigned: ${formatDurationHuman(entryBreak.unattributedSeconds)}`
+                                        : `Recorded break: ${formatDurationHuman(entryBreak.unattributedSeconds)}`}
+                                    </span>
+                                  </span>
+                                )}
+                                {entryBreak.sessions.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleBreakDetails(entry.id)}
+                                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    <span>{isExpanded ? 'Hide breaks' : 'Break log'}</span>
+                                    {isExpanded ? (
+                                      <ChevronUp className="h-3 w-3" />
+                                    ) : (
+                                      <ChevronDown className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                              {isExpanded && entryBreak.sessions.length > 0 && (
+                                <div className="rounded-md border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground space-y-1">
+                                  {entryBreak.sessions.map((b) => (
+                                    <div
+                                      key={b.id}
+                                      className="flex flex-wrap items-center justify-between gap-2"
+                                    >
+                                      <span className="font-medium text-foreground">
+                                        {formatBreakCategoryLabel(b.category)}
+                                        {b.notes ? ` — ${b.notes}` : ''}
+                                      </span>
+                                      <span className="font-mono tabular-nums">
+                                        {formatISTTime(b.started_at)} – {formatISTTime(b.ended_at)} (
+                                        {formatDurationHuman(b.duration_seconds || 0)})
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex items-center justify-between gap-4 sm:justify-end">
@@ -605,10 +717,15 @@ export function TimeTrackerPage() {
                             <p className="font-mono text-sm font-semibold tabular-nums">
                               {formatDurationHMS(secs)}
                             </p>
-                            <p className="text-[11px] text-muted-foreground">
+                            <p className="text-[11px] text-muted-foreground" title={breakTooltip}>
                               {formatISTTime(entry.started_at)} – {formatISTTime(entry.ended_at)}
-                              {(entry.break_seconds ?? 0) > 0 && (
-                                <> · Break: {formatDurationHuman(entry.break_seconds!)}</>
+                              {hasBreaks && entryBreak && (
+                                <>
+                                  {' · '}Break: {formatDurationHuman(entryBreak.totalSeconds)}
+                                  {entryBreak.breakCount > 1
+                                    ? ` (${entryBreak.breakCount} breaks)`
+                                    : ''}
+                                </>
                               )}
                             </p>
                           </div>

@@ -152,6 +152,7 @@ export function ProjectsPage() {
   const secondsByProject = useMemo(() => {
     const map = new Map<string, number>();
     for (const e of entries) {
+      if (!e.project_id) continue;
       map.set(e.project_id, (map.get(e.project_id) ?? 0) + computeEffectiveSeconds(e, nowMs));
     }
     return map;

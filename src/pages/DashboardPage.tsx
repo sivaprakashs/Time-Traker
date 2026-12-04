@@ -49,7 +49,7 @@ import type { TeamDashboardSummary, TimeEntryWithRelations } from '@/types/datab
 
 export function DashboardPage() {
   const { user, profile, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
-  const { activeTimer, elapsedSeconds } = useTimer();
+  const { activeTimer, elapsedSeconds, isOnBreak, breakElapsedSeconds } = useTimer();
 
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
   const [teamSummary, setTeamSummary] = useState<TeamDashboardSummary | null>(null);
@@ -118,6 +118,19 @@ export function DashboardPage() {
         .filter((e) => e.work_date === todayIST)
         .reduce((acc, e) => acc + getEntrySeconds(e), 0),
     [getEntrySeconds, myEntries, todayIST],
+  );
+
+  const myTodayBreakSeconds = useMemo(
+    () =>
+      myEntries
+        .filter((e) => e.work_date === todayIST)
+        .reduce((acc, e) => {
+          const closedBreak = e.break_seconds ?? 0;
+          const activeBreakDelta =
+            activeTimer && e.id === activeTimer.id && isOnBreak ? breakElapsedSeconds : 0;
+          return acc + closedBreak + activeBreakDelta;
+        }, 0),
+    [activeTimer, breakElapsedSeconds, isOnBreak, myEntries, todayIST],
   );
 
   const myWeekSeconds = useMemo(
@@ -226,7 +239,12 @@ export function DashboardPage() {
             <p className="text-2xl font-semibold tabular-nums">
               {formatDurationHuman(myTodaySeconds)}
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">Your logged time today</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Net logged today
+              {(myTodayBreakSeconds > 0 || isOnBreak) && (
+                <> · Break: {formatDurationHuman(myTodayBreakSeconds)}</>
+              )}
+            </p>
           </CardContent>
         </Card>
 
@@ -274,6 +292,9 @@ export function DashboardPage() {
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {formatDurationHuman(teamSummary?.team_week_seconds ?? 0)} this week
+                  {(teamSummary?.team_today_break_seconds ?? 0) > 0 && (
+                    <> · {formatDurationHuman(teamSummary!.team_today_break_seconds!)} break today</>
+                  )}
                 </p>
               </CardContent>
             </Card>
@@ -288,7 +309,8 @@ export function DashboardPage() {
                   {teamSummary?.active_members_count ?? 0}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {teamSummary?.running_timers_count ?? 0} tracking live now
+                  {teamSummary?.running_timers_count ?? 0} tracking live ·{' '}
+                  {teamSummary?.on_break_count ?? 0} on break
                 </p>
               </CardContent>
             </Card>

@@ -316,6 +316,64 @@ export async function fetchBreakSessionsForEntry(timeEntryId: string): Promise<B
   return (data ?? []) as BreakSession[];
 }
 
+export async function fetchBreakSessionsForEntries(
+  entryIds: string[],
+  companyId?: string | null,
+): Promise<BreakSession[]> {
+  const uniqueIds = Array.from(new Set(entryIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return [];
+
+  const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  const chunkSize = 200;
+  const allSessions: BreakSession[] = [];
+
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    let query = client
+      .from('break_sessions')
+      .select('*')
+      .in('time_entry_id', chunk)
+      .is('deleted_at', null)
+      .order('started_at', { ascending: true });
+
+    if (cid) query = query.eq('company_id', cid);
+
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+    if (Array.isArray(data)) {
+      allSessions.push(...(data as BreakSession[]));
+    }
+  }
+
+  allSessions.sort((a, b) => a.started_at.localeCompare(b.started_at));
+  return allSessions;
+}
+
+export async function attachBreakSessionsToEntries(
+  entries: TimeEntryWithRelations[],
+  companyId?: string | null,
+): Promise<TimeEntryWithRelations[]> {
+  if (entries.length === 0) return entries;
+
+  const sessions = await fetchBreakSessionsForEntries(
+    entries.map((entry) => entry.id),
+    companyId,
+  );
+
+  const sessionsByEntry = new Map<string, BreakSession[]>();
+  for (const session of sessions) {
+    const existing = sessionsByEntry.get(session.time_entry_id) ?? [];
+    existing.push(session);
+    sessionsByEntry.set(session.time_entry_id, existing);
+  }
+
+  return entries.map((entry) => ({
+    ...entry,
+    break_sessions: sessionsByEntry.get(entry.id) ?? [],
+  }));
+}
+
 export async function fetchActiveBreakSession(timeEntryId: string): Promise<BreakSession | null> {
   const client = requireSupabase();
   const { data, error } = await client

@@ -154,7 +154,7 @@ export interface TimeEntry {
   id: string;
   company_id?: string;
   user_id: string;
-  project_id: string;
+  project_id: string | null;
   task_id: string | null;
   description: string;
   status: TimeEntryStatus;
@@ -197,4 +197,16 @@ export interface TeamDashboardSummary {
   team_total_seconds: number;
   team_today_break_seconds?: number;
   company_daily_target_minutes?: number | null;
+}
+
+export interface DailyWorkingSummary {
+  work_date: string;
+  user_id: string;
+  full_name: string;
+  net_working_seconds: number;
+  total_break_seconds: number;
+  break_count: number;
+  target_minutes: number | null;
+  remaining_seconds: number;
+  overtime_seconds: number;
 }

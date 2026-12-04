@@ -69,7 +69,7 @@ export function TimeEntryFormDialog({
   useEffect(() => {
     if (!open) return;
     if (editingEntry) {
-      setProjectId(editingEntry.project_id);
+      setProjectId(editingEntry.project_id ?? '');
       setTaskId(editingEntry.task_id ?? NONE_TASK_VALUE);
       setWorkDate(editingEntry.work_date);
       setStartTime(utcIsoToISTTimeInput(editingEntry.started_at) || '09:30');

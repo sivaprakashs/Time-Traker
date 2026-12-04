@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Coffee,
   Download,
   Edit2,
   FileSpreadsheet,
@@ -12,6 +13,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -21,7 +23,17 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/ui/toast';
 import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
 import {
+  ADHOC_PROJECT_KEY,
+  ADHOC_PROJECT_LABEL,
+  formatBreakCategoriesSummary,
+  formatBreakCategoryLabel,
+  getEntryProjectLabel,
+  getProjectGroupingKey,
+  summarizeEntriesBreaks,
+} from '@/lib/breaks';
+import {
   deleteTimeEntry,
+  fetchBreakSessionsForEntries,
   fetchProjectsBundle,
   fetchTeamProfiles,
   fetchTimeEntries,
@@ -61,7 +73,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import type { Profile, Project, Task, TimeEntryWithRelations } from '@/types/database';
+import type { BreakSession, Profile, Project, Task, TimeEntryWithRelations } from '@/types/database';
 
 type ViewMode = 'daily' | 'weekly' | 'monthly' | 'custom';
 const ALL_VALUE = '__all__';
@@ -82,7 +94,7 @@ export function ReportsPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [teamProfiles, setTeamProfiles] = useState<Profile[]>([]);
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
-  const [monthlyTotalSeconds, setMonthlyTotalSeconds] = useState<number>(0);
+  const [monthEntries, setMonthEntries] = useState<TimeEntryWithRelations[]>([]);
   const [loading, setLoading] = useState(true);
   const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
 
@@ -131,7 +143,7 @@ export function ReportsPage() {
           : undefined
         : user.id;
 
-      const [rangeEntries, monthEntries] = await Promise.all([
+      const [rangeEntries, monthRangeEntries] = await Promise.all([
         fetchTimeEntries({
           companyId: activeCompanyId,
           startDate: dateRange.start,
@@ -150,11 +162,38 @@ export function ReportsPage() {
         }),
       ]);
 
-      setEntries(rangeEntries);
-      const nowMs = getServerNowMs();
-      setMonthlyTotalSeconds(
-        monthEntries.reduce((acc, item) => acc + computeEffectiveSeconds(item, nowMs), 0),
+      const allEntryIds = Array.from(
+        new Set([...rangeEntries.map((item) => item.id), ...monthRangeEntries.map((item) => item.id)]),
       );
+
+      let hydratedRange = rangeEntries;
+      let hydratedMonth = monthRangeEntries;
+
+      if (allEntryIds.length > 0) {
+        try {
+          const sessions = await fetchBreakSessionsForEntries(allEntryIds, activeCompanyId);
+          const sessionsByEntry = new Map<string, BreakSession[]>();
+          for (const session of sessions) {
+            const existing = sessionsByEntry.get(session.time_entry_id) ?? [];
+            existing.push(session);
+            sessionsByEntry.set(session.time_entry_id, existing);
+          }
+
+          hydratedRange = rangeEntries.map((item) => ({
+            ...item,
+            break_sessions: sessionsByEntry.get(item.id) ?? [],
+          }));
+          hydratedMonth = monthRangeEntries.map((item) => ({
+            ...item,
+            break_sessions: sessionsByEntry.get(item.id) ?? [],
+          }));
+        } catch {
+          // Retain time_entries.break_seconds fallback when break_sessions cannot be queried
+        }
+      }
+
+      setEntries(hydratedRange);
+      setMonthEntries(hydratedMonth);
     } catch (err) {
       toast({
         title: 'Failed to load reports',
@@ -169,7 +208,6 @@ export function ReportsPage() {
     dateRange.end,
     dateRange.start,
     employeeFilter,
-    getServerNowMs,
     isAdmin,
     monthBounds.end,
     monthBounds.start,
@@ -185,9 +223,25 @@ export function ReportsPage() {
 
   const nowMs = getServerNowMs();
 
+  // Net working seconds (completed breaks already excluded by backend; never subtract break time again)
   const totalRangeSeconds = useMemo(
     () => entries.reduce((acc, e) => acc + computeEffectiveSeconds(e, nowMs), 0),
     [entries, nowMs],
+  );
+
+  const rangeBreakSummary = useMemo(
+    () => summarizeEntriesBreaks(entries, nowMs),
+    [entries, nowMs],
+  );
+
+  const monthlyTotalSeconds = useMemo(
+    () => monthEntries.reduce((acc, item) => acc + computeEffectiveSeconds(item, nowMs), 0),
+    [monthEntries, nowMs],
+  );
+
+  const monthlyBreakSummary = useMemo(
+    () => summarizeEntriesBreaks(monthEntries, nowMs),
+    [monthEntries, nowMs],
   );
 
   // Employee-wise summary (Admin only)
@@ -195,23 +249,36 @@ export function ReportsPage() {
     if (!isAdmin) return [];
     const map = new Map<
       string,
-      { id: string; name: string; email: string; entriesCount: number; seconds: number }
+      {
+        id: string;
+        name: string;
+        email: string;
+        entriesCount: number;
+        seconds: number;
+        breakSeconds: number;
+        breakCount: number;
+      }
     >();
     for (const e of entries) {
       const id = e.user_id;
+      const entryBreak = rangeBreakSummary.byEntryId.get(e.id);
       const existing = map.get(id) ?? {
         id,
         name: e.profile?.full_name || e.profile?.email || 'Member',
         email: e.profile?.email || '',
         entriesCount: 0,
         seconds: 0,
+        breakSeconds: 0,
+        breakCount: 0,
       };
       existing.entriesCount += 1;
       existing.seconds += computeEffectiveSeconds(e, nowMs);
+      existing.breakSeconds += entryBreak?.totalSeconds ?? 0;
+      existing.breakCount += entryBreak?.breakCount ?? 0;
       map.set(id, existing);
     }
     return Array.from(map.values()).sort((a, b) => b.seconds - a.seconds);
-  }, [entries, isAdmin, nowMs]);
+  }, [entries, isAdmin, nowMs, rangeBreakSummary]);
 
   const handleDeleteEntry = async (entryId: string) => {
     if (!window.confirm('Delete this time entry permanently?')) return;
@@ -228,35 +295,63 @@ export function ReportsPage() {
     }
   };
 
-  // Project-wise summary
+  // Project-wise summary (includes ad-hoc null project_id group cleanly)
   const projectSummary = useMemo(() => {
     const map = new Map<
       string,
-      { id: string; name: string; color: string; entriesCount: number; seconds: number }
+      {
+        id: string;
+        name: string;
+        color: string;
+        isAdhoc: boolean;
+        entriesCount: number;
+        seconds: number;
+        breakSeconds: number;
+        breakCount: number;
+      }
     >();
     for (const e of entries) {
-      const id = e.project_id;
+      const isAdhoc = e.project_id === null;
+      const id = getProjectGroupingKey(e.project_id);
+      const entryBreak = rangeBreakSummary.byEntryId.get(e.id);
       const existing = map.get(id) ?? {
         id,
-        name: e.project?.name || 'Project',
-        color: e.project?.color || '#4f46e5',
+        name: isAdhoc ? ADHOC_PROJECT_LABEL : getEntryProjectLabel(e),
+        color: isAdhoc ? '#64748b' : e.project?.color || '#4f46e5',
+        isAdhoc,
         entriesCount: 0,
         seconds: 0,
+        breakSeconds: 0,
+        breakCount: 0,
       };
       existing.entriesCount += 1;
       existing.seconds += computeEffectiveSeconds(e, nowMs);
+      existing.breakSeconds += entryBreak?.totalSeconds ?? 0;
+      existing.breakCount += entryBreak?.breakCount ?? 0;
       map.set(id, existing);
     }
     return Array.from(map.values()).sort((a, b) => b.seconds - a.seconds);
-  }, [entries, nowMs]);
+  }, [entries, nowMs, rangeBreakSummary]);
 
-  // Chart data across selected range (capped cleanly)
+  const assignedProjectsActiveCount = useMemo(
+    () => projectSummary.filter((p) => !p.isAdhoc && p.id !== ADHOC_PROJECT_KEY).length,
+    [projectSummary],
+  );
+  const hasAdhocEntries = useMemo(
+    () => projectSummary.some((p) => p.isAdhoc || p.id === ADHOC_PROJECT_KEY),
+    [projectSummary],
+  );
+
+  // Chart data across selected range (attributed to entry start work_date in IST)
   const chartData = useMemo(() => {
     const days = getISTDaysInRange(dateRange.start, dateRange.end);
     return days.map((day) => {
-      const daySeconds = entries
-        .filter((e) => e.work_date === day)
-        .reduce((acc, e) => acc + computeEffectiveSeconds(e, nowMs), 0);
+      const dayEntries = entries.filter((e) => e.work_date === day);
+      const daySeconds = dayEntries.reduce((acc, e) => acc + computeEffectiveSeconds(e, nowMs), 0);
+      const dayBreakSeconds = dayEntries.reduce(
+        (acc, e) => acc + (rangeBreakSummary.byEntryId.get(e.id)?.totalSeconds ?? 0),
+        0,
+      );
       return {
         date: day,
         label:
@@ -264,9 +359,10 @@ export function ReportsPage() {
             ? formatISTDate(day, { weekday: 'short', day: '2-digit' })
             : day.slice(8, 10),
         hours: Number(formatHoursDecimal(daySeconds)),
+        breakHours: Number(formatHoursDecimal(dayBreakSeconds)),
       };
     });
-  }, [dateRange.end, dateRange.start, entries, nowMs]);
+  }, [dateRange.end, dateRange.start, entries, nowMs, rangeBreakSummary]);
 
   const shiftPeriod = (direction: -1 | 1) => {
     if (viewMode === 'daily') {
@@ -420,17 +516,36 @@ export function ReportsPage() {
       </Card>
 
       {/* Summary Cards */}
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription className="text-xs">Selected Period Total</CardDescription>
+            <CardDescription className="text-xs">Net Working Hours</CardDescription>
           </CardHeader>
           <CardContent>
             <p className="text-2xl font-semibold tabular-nums">
               {formatDurationHuman(totalRangeSeconds)}
             </p>
             <p className="mt-1 font-mono text-xs text-muted-foreground">
-              {formatHoursDecimal(totalRangeSeconds)} decimal hrs
+              {formatHoursDecimal(totalRangeSeconds)} hrs (breaks excluded)
+            </p>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription className="text-xs flex items-center gap-1.5">
+              <Coffee className="h-3.5 w-3.5 text-amber-600" />
+              Total Break Hours
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <p className="text-2xl font-semibold tabular-nums">
+              {formatDurationHuman(rangeBreakSummary.totalSeconds)}
+            </p>
+            <p className="mt-1 font-mono text-xs text-muted-foreground">
+              {formatHoursDecimal(rangeBreakSummary.totalSeconds)} hrs ·{' '}
+              {rangeBreakSummary.breakCount} break{rangeBreakSummary.breakCount === 1 ? '' : 's'}
+              {rangeBreakSummary.hasActiveBreak ? ' (active)' : ''}
             </p>
           </CardContent>
         </Card>
@@ -438,7 +553,7 @@ export function ReportsPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription className="text-xs">
-              Monthly Total ({formatISTDate(anchorDate, { month: 'short', year: 'numeric' })})
+              Monthly Net Work ({formatISTDate(anchorDate, { month: 'short', year: 'numeric' })})
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -446,7 +561,8 @@ export function ReportsPage() {
               {formatDurationHuman(monthlyTotalSeconds)}
             </p>
             <p className="mt-1 font-mono text-xs text-muted-foreground">
-              {formatHoursDecimal(monthlyTotalSeconds)} decimal hrs
+              {formatHoursDecimal(monthlyTotalSeconds)} hrs · Break:{' '}
+              {formatDurationHuman(monthlyBreakSummary.totalSeconds)}
             </p>
           </CardContent>
         </Card>
@@ -466,19 +582,24 @@ export function ReportsPage() {
             <CardDescription className="text-xs">Projects Active</CardDescription>
           </CardHeader>
           <CardContent>
-            <p className="text-2xl font-semibold tabular-nums">{projectSummary.length}</p>
-            <p className="mt-1 text-xs text-muted-foreground">With logged hours in range</p>
+            <p className="text-2xl font-semibold tabular-nums">{assignedProjectsActiveCount}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {hasAdhocEntries ? 'Includes ad-hoc entries' : 'With logged hours in range'}
+            </p>
           </CardContent>
         </Card>
       </div>
 
-      {/* Working-hour Chart */}
+      {/* Net Working & Break Hours Chart */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-semibold">Working Hours Chart</CardTitle>
+          <CardTitle className="text-sm font-semibold">
+            Net Working &amp; Break Hours Chart
+          </CardTitle>
           <CardDescription className="text-xs">
-            Daily working hours from {formatISTDate(dateRange.start)} to{' '}
-            {formatISTDate(dateRange.end)} (IST)
+            Daily net working hours (breaks excluded) and break hours from{' '}
+            {formatISTDate(dateRange.start)} to {formatISTDate(dateRange.end)} (IST, grouped by
+            entry work_date)
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -510,13 +631,115 @@ export function ReportsPage() {
                       borderRadius: '8px',
                       fontSize: '12px',
                     }}
-                    formatter={(val: unknown) => [`${val} hrs`, 'Logged']}
+                    formatter={(val: unknown, name: unknown) => [
+                      `${val} hrs`,
+                      name === 'breakHours' ? 'Break Hours' : 'Net Work',
+                    ]}
                   />
-                  <Bar dataKey="hours" fill="var(--primary)" radius={[4, 4, 0, 0]} maxBarSize={40} />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Bar
+                    dataKey="hours"
+                    name="Net Work"
+                    fill="var(--primary)"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={32}
+                  />
+                  <Bar
+                    dataKey="breakHours"
+                    name="Break Hours"
+                    fill="#f59e0b"
+                    radius={[4, 4, 0, 0]}
+                    maxBarSize={32}
+                  />
                 </BarChart>
               </ResponsiveContainer>
             )}
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Break Category Breakdown */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm font-semibold">Break Breakdown by Category</CardTitle>
+          <CardDescription className="text-xs">
+            Category-wise break duration and count for the selected period
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="p-0">
+          {rangeBreakSummary.totalSeconds === 0 && rangeBreakSummary.breakCount === 0 ? (
+            <p className="py-6 text-center text-xs text-muted-foreground">
+              No breaks recorded for the selected filters.
+            </p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Category</TableHead>
+                  <TableHead className="text-right">Breaks</TableHead>
+                  <TableHead className="text-right">Duration</TableHead>
+                  <TableHead className="text-right">Share</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rangeBreakSummary.byCategory.map((cat) => {
+                  const pct =
+                    rangeBreakSummary.totalSeconds > 0
+                      ? Math.round((cat.seconds / rangeBreakSummary.totalSeconds) * 100)
+                      : 0;
+                  return (
+                    <TableRow key={cat.category} className={cat.count === 0 ? 'opacity-60' : ''}>
+                      <TableCell className="text-xs font-medium">
+                        {cat.label}
+                        {cat.hasActive && (
+                          <Badge variant="secondary" className="ml-2 text-[10px]">
+                            Active
+                          </Badge>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right text-xs">{cat.count}</TableCell>
+                      <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
+                        {cat.seconds > 0 || cat.count > 0
+                          ? `${formatDurationHuman(cat.seconds)} (${formatHoursDecimal(cat.seconds)}h)`
+                          : '—'}
+                      </TableCell>
+                      <TableCell className="text-right text-xs text-muted-foreground">
+                        {cat.seconds > 0 ? `${pct}%` : '—'}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+                {rangeBreakSummary.unattributedSeconds > 0 && (
+                  <TableRow>
+                    <TableCell className="text-xs font-medium text-muted-foreground">
+                      Recorded (No Category Details)
+                    </TableCell>
+                    <TableCell className="text-right text-xs text-muted-foreground">—</TableCell>
+                    <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
+                      {formatDurationHuman(rangeBreakSummary.unattributedSeconds)} (
+                      {formatHoursDecimal(rangeBreakSummary.unattributedSeconds)}h)
+                    </TableCell>
+                    <TableCell className="text-right text-xs text-muted-foreground">
+                      {rangeBreakSummary.totalSeconds > 0
+                        ? `${Math.round((rangeBreakSummary.unattributedSeconds / rangeBreakSummary.totalSeconds) * 100)}%`
+                        : '—'}
+                    </TableCell>
+                  </TableRow>
+                )}
+                <TableRow className="bg-muted/30 font-semibold">
+                  <TableCell className="text-xs">Total Breaks</TableCell>
+                  <TableCell className="text-right text-xs">{rangeBreakSummary.breakCount}</TableCell>
+                  <TableCell className="text-right font-mono text-xs tabular-nums">
+                    {formatDurationHuman(rangeBreakSummary.totalSeconds)} (
+                    {formatHoursDecimal(rangeBreakSummary.totalSeconds)}h)
+                  </TableCell>
+                  <TableCell className="text-right text-xs">
+                    {rangeBreakSummary.totalSeconds > 0 ? '100%' : '—'}
+                  </TableCell>
+                </TableRow>
+              </TableBody>
+            </Table>
+          )}
         </CardContent>
       </Card>
 
@@ -525,7 +748,9 @@ export function ReportsPage() {
         {isAdmin && (
           <Card>
             <CardHeader>
-              <CardTitle className="text-sm font-semibold">Employee-wise Working Hours</CardTitle>
+              <CardTitle className="text-sm font-semibold">
+                Employee-wise Net Work &amp; Breaks
+              </CardTitle>
             </CardHeader>
             <CardContent className="p-0">
               {employeeSummary.length === 0 ? (
@@ -538,7 +763,8 @@ export function ReportsPage() {
                     <TableRow>
                       <TableHead>Employee</TableHead>
                       <TableHead className="text-right">Entries</TableHead>
-                      <TableHead className="text-right">Hours</TableHead>
+                      <TableHead className="text-right">Net Work</TableHead>
+                      <TableHead className="text-right">Breaks</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -554,6 +780,11 @@ export function ReportsPage() {
                         <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
                           {formatDurationHuman(emp.seconds)} ({formatHoursDecimal(emp.seconds)}h)
                         </TableCell>
+                        <TableCell className="text-right font-mono text-xs text-muted-foreground tabular-nums">
+                          {emp.breakSeconds > 0 || emp.breakCount > 0
+                            ? `${formatDurationHuman(emp.breakSeconds)}${emp.breakCount > 0 ? ` (${emp.breakCount})` : ''}`
+                            : '—'}
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -565,7 +796,9 @@ export function ReportsPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm font-semibold">Project-wise Working Hours</CardTitle>
+            <CardTitle className="text-sm font-semibold">
+              Project-wise Net Work &amp; Breaks
+            </CardTitle>
           </CardHeader>
           <CardContent className="p-0">
             {projectSummary.length === 0 ? (
@@ -578,7 +811,8 @@ export function ReportsPage() {
                   <TableRow>
                     <TableHead>Project</TableHead>
                     <TableHead className="text-right">Entries</TableHead>
-                    <TableHead className="text-right">Hours</TableHead>
+                    <TableHead className="text-right">Net Work</TableHead>
+                    <TableHead className="text-right">Breaks</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -597,6 +831,11 @@ export function ReportsPage() {
                       <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
                         {formatDurationHuman(proj.seconds)} ({formatHoursDecimal(proj.seconds)}h)
                       </TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground tabular-nums">
+                        {proj.breakSeconds > 0 || proj.breakCount > 0
+                          ? `${formatDurationHuman(proj.breakSeconds)}${proj.breakCount > 0 ? ` (${proj.breakCount})` : ''}`
+                          : '—'}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
@@ -611,7 +850,8 @@ export function ReportsPage() {
         <CardHeader>
           <CardTitle className="text-sm font-semibold">Daily Time Records</CardTitle>
           <CardDescription className="text-xs">
-            Complete audit table of entries matching the selected filters
+            Complete audit table of net working hours (breaks excluded) and recorded breaks matching
+            the selected filters
           </CardDescription>
         </CardHeader>
         <CardContent className="p-0">
@@ -633,53 +873,98 @@ export function ReportsPage() {
                   <TableHead>Description</TableHead>
                   <TableHead>Time (IST)</TableHead>
                   <TableHead>Type</TableHead>
-                  <TableHead className="text-right">Duration</TableHead>
+                  <TableHead className="text-right">Break</TableHead>
+                  <TableHead className="text-right">Net Work</TableHead>
                   {isAdmin && <TableHead className="text-right">Actions</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {entries.map((entry) => (
-                  <TableRow key={entry.id}>
-                    <TableCell className="whitespace-nowrap text-xs">
-                      {formatISTDate(entry.work_date)}
-                    </TableCell>
-                    {isAdmin && (
-                      <TableCell className="whitespace-nowrap text-xs font-medium">
-                        {entry.profile?.full_name || entry.profile?.email || 'Member'}
+                {entries.map((entry) => {
+                  const entryBreak = rangeBreakSummary.byEntryId.get(entry.id);
+                  const hasEntryBreaks =
+                    Boolean(entryBreak) &&
+                    (entryBreak!.totalSeconds > 0 || entryBreak!.breakCount > 0);
+                  const categorySummaryText = entryBreak
+                    ? formatBreakCategoriesSummary(
+                        entryBreak.categories,
+                        entryBreak.unattributedSeconds,
+                      )
+                    : '';
+                  const breakIntervalsTitle =
+                    entryBreak && entryBreak.sessions.length > 0
+                      ? entryBreak.sessions
+                          .map((b) => {
+                            const label = formatBreakCategoryLabel(b.category);
+                            const span = `${formatISTTime(b.started_at)} – ${formatISTTime(b.ended_at)}`;
+                            return `${label}: ${span}`;
+                          })
+                          .join('\n')
+                      : undefined;
+
+                  return (
+                    <TableRow key={entry.id}>
+                      <TableCell className="whitespace-nowrap text-xs">
+                        {formatISTDate(entry.work_date)}
                       </TableCell>
-                    )}
-                    <TableCell>
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="h-2.5 w-2.5 shrink-0 rounded-full"
-                          style={{ backgroundColor: entry.project?.color || '#4f46e5' }}
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium truncate">
-                            {entry.project?.name || 'Project'}
-                          </p>
-                          {entry.task && (
-                            <p className="text-[11px] text-muted-foreground truncate">
-                              {entry.task.title}
+                      {isAdmin && (
+                        <TableCell className="whitespace-nowrap text-xs font-medium">
+                          {entry.profile?.full_name || entry.profile?.email || 'Member'}
+                        </TableCell>
+                      )}
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor:
+                                entry.project_id === null
+                                  ? '#64748b'
+                                  : entry.project?.color || '#4f46e5',
+                            }}
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium truncate">
+                              {getEntryProjectLabel(entry)}
                             </p>
-                          )}
+                            {entry.task && (
+                              <p className="text-[11px] text-muted-foreground truncate">
+                                {entry.task.title}
+                              </p>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </TableCell>
-                    <TableCell className="max-w-[240px] truncate text-xs text-muted-foreground">
-                      {entry.description || '—'}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
-                      {formatISTTime(entry.started_at)} – {formatISTTime(entry.ended_at)}
-                    </TableCell>
-                    <TableCell>
-                      <Badge variant="outline" className="capitalize text-[11px]">
-                        {entry.entry_type}
-                      </Badge>
-                    </TableCell>
-                    <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
-                      {formatDurationHMS(computeEffectiveSeconds(entry, nowMs))}
-                    </TableCell>
+                      </TableCell>
+                      <TableCell className="max-w-[240px] truncate text-xs text-muted-foreground">
+                        {entry.description || '—'}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {formatISTTime(entry.started_at)} – {formatISTTime(entry.ended_at)}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className="capitalize text-[11px]">
+                          {entry.entry_type}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right text-xs tabular-nums" title={breakIntervalsTitle}>
+                        {hasEntryBreaks && entryBreak ? (
+                          <div className="space-y-0.5">
+                            <p className="font-mono font-medium">
+                              {formatDurationHuman(entryBreak.totalSeconds)}
+                              {entryBreak.hasActiveBreak ? ' (active)' : ''}
+                            </p>
+                            {categorySummaryText && (
+                              <p className="max-w-[180px] truncate text-[11px] text-muted-foreground ml-auto">
+                                {categorySummaryText}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs font-semibold tabular-nums">
+                        {formatDurationHMS(computeEffectiveSeconds(entry, nowMs))}
+                      </TableCell>
                     {isAdmin && (
                       <TableCell className="text-right whitespace-nowrap">
                         {entry.status === 'completed' ? (
@@ -710,7 +995,8 @@ export function ReportsPage() {
                       </TableCell>
                     )}
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
           )}
