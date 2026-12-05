@@ -4,7 +4,9 @@ export type AccountStatus = 'active' | 'inactive';
 export type MembershipStatus = 'active' | 'inactive' | 'pending';
 export type InvitationStatus = 'pending' | 'accepted' | 'revoked';
 export type ProjectStatus = 'active' | 'archived';
-export type TaskStatus = 'todo' | 'in_progress' | 'done';
+export type TaskStatus = 'todo' | 'in_progress' | 'blocked' | 'done' | 'archived';
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+export type WorkdayStatus = 'not_started' | 'active' | 'submitted' | 'missed_eod';
 export type TimeEntryStatus = 'running' | 'paused' | 'completed';
 export type TimeEntryType = 'timer' | 'manual';
 export type TimeEntryLockStatus = 'unlocked' | 'locked' | 'approved';
@@ -82,6 +84,7 @@ export interface WorkspaceMembership {
   joined_at: string | null;
   plan_key: string;
   subscription_status: string;
+  workday_workflow_enabled?: boolean;
   enabled_modules: string[];
 }
 
@@ -145,9 +148,158 @@ export interface Task {
   title: string;
   description: string;
   status: TaskStatus;
+  primary_assignee_id?: string | null;
+  priority?: TaskPriority;
+  estimated_minutes?: number | null;
+  due_date?: string | null;
+  blocked_reason?: string | null;
+  completed_at?: string | null;
+  completed_by?: string | null;
+  archived_at?: string | null;
+  archived_by?: string | null;
   created_by: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface TaskAssignee {
+  id: string;
+  company_id: string;
+  project_id: string;
+  task_id: string;
+  user_id: string;
+  assignee_role: 'primary' | 'secondary';
+  assigned_by: string | null;
+  assigned_at: string;
+  profile?: {
+    id: string;
+    full_name: string;
+    email?: string;
+    role: string;
+    department?: string;
+  };
+}
+
+export interface TaskWithAssignees extends Task {
+  primary_assignee?: {
+    id: string;
+    full_name: string;
+    email?: string;
+    role: string;
+  } | null;
+  assignees?: TaskAssignee[];
+}
+
+export interface EmployeeWorkday {
+  id: string;
+  company_id: string;
+  user_id: string;
+  work_date: string;
+  status: 'active' | 'submitted' | 'missed_eod';
+  started_at: string | null;
+  started_source: 'employee_start' | 'admin_manual_entry' | 'missed_eod_backfill' | 'legacy_backfill';
+  submitted_at: string | null;
+  eod_summary: string;
+  total_work_seconds: number;
+  total_break_seconds: number;
+  missed_marked_at: string | null;
+  missed_marked_by: string | null;
+  missed_reason: string;
+  late_submitted_at: string | null;
+  late_submission_note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkdayStatusResponse {
+  company_id: string;
+  workday_workflow_enabled: boolean;
+  work_date: string;
+  workday: EmployeeWorkday | null;
+}
+
+export interface WorkdayRosterEntry {
+  workday_id: string | null;
+  company_id: string;
+  user_id: string;
+  full_name: string;
+  role: string;
+  work_date: string;
+  status: WorkdayStatus;
+  is_persisted: boolean;
+  started_at: string | null;
+  submitted_at: string | null;
+  late_submitted_at: string | null;
+  total_work_seconds: number;
+  total_break_seconds: number;
+  eod_summary: string;
+  missed_reason: string;
+}
+
+export interface CompanyWorkdaysResponse {
+  company_id: string;
+  workday_workflow_enabled?: boolean;
+  start_date: string;
+  end_date: string;
+  workdays: EmployeeWorkday[];
+  daily_roster: WorkdayRosterEntry[];
+}
+
+export interface ProjectMemberDirectoryEntry {
+  user_id: string;
+  full_name: string;
+  role: string;
+  assigned_at: string;
+}
+
+export interface ProjectMemberDirectoryResponse {
+  project_id: string;
+  members: ProjectMemberDirectoryEntry[];
+}
+
+export interface TaskProgressRpcResult {
+  task_id: string;
+  project_id: string;
+  status: TaskStatus;
+  blocked_reason: string;
+  priority: TaskPriority;
+  estimated_minutes: number | null;
+  logged_seconds: number;
+  entries_count: number;
+  assignees: Array<{
+    user_id: string;
+    assignee_role: 'primary' | 'secondary';
+    assigned_at: string;
+  }>;
+}
+
+export interface TaskProgressSummaryRow {
+  task_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  estimated_minutes: number | null;
+  due_date: string | null;
+  blocked_reason: string | null;
+  primary_assignee_id: string | null;
+  primary_assignee_name: string | null;
+  collaborator_names: string[];
+  collaborator_ids: string[];
+  logged_seconds: number;
+  break_seconds: number;
+  entries_count: number;
+  active_timers_count: number;
+  updated_at: string;
+}
+
+export interface CompanyTimeOverview {
+  company_id: string;
+  work_date: string;
+  total_completed_seconds: number;
+  active_sessions_count: number;
 }
 
 export interface TimeEntry {

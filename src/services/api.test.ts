@@ -18,13 +18,27 @@ vi.mock('@/lib/supabase', () => ({
 
 import {
   TIME_ENTRY_SELECT,
+  assignTaskMembers,
   attachBreakSessionsToEntries,
+  configureCompanyWorkdayWorkflow,
+  createManualTimeEntry,
+  createTask,
+  deleteTask,
   endBreakSession,
+  endWorkday,
   fetchActiveBreakSession,
   fetchBreakSessionsForEntries,
   fetchBreakSessionsForEntry,
   fetchTimeEntries,
+  getCompanyWorkdays,
+  getMyWorkdayStatus,
+  getTaskProgressSummary,
+  markWorkdayMissedEod,
+  setProjectMembers,
   startBreakSession,
+  startWorkday,
+  submitLateWorkdaySummary,
+  updateTask,
   updateTimeEntry,
 } from '@/services/api';
 
@@ -276,5 +290,219 @@ describe('time_entries PostgREST profile relationship embedding', () => {
     expect(gteCalls).toEqual([['work_date', '2026-12-01']]);
     expect(lteCalls).toEqual([['work_date', '2026-12-07']]);
     expect(eqCalls).toEqual([['company_id', '11111111-1111-4111-8111-111111111111']]);
+  });
+});
+
+describe('Migration 005 RPC client wrappers', () => {
+  beforeEach(() => {
+    mockSelect.mockReset();
+    mockFrom.mockReset();
+    mockRpc.mockReset();
+  });
+
+  it('routes setProjectMembers through set_project_members RPC with deduplicated IDs and changed metadata', async () => {
+    mockRpc.mockResolvedValueOnce({
+      data: {
+        changed: false,
+        added_count: 0,
+        removed_count: 0,
+        scoped_member_ids: ['u-mgr', 'u-emp1'],
+      },
+      error: null,
+    });
+
+    const result = await setProjectMembers('proj-1', ['u-mgr', 'u-emp1', 'u-mgr'], 'u-mgr');
+    expect(mockRpc).toHaveBeenCalledWith('set_project_members', {
+      p_project_id: 'proj-1',
+      p_user_ids: ['u-mgr', 'u-emp1'],
+    });
+    expect(result.changed).toBe(false);
+    expect(mockFrom).not.toHaveBeenCalled();
+  });
+
+  it('routes task creation, assignment, status update, archiving, and deletion through Migration 005 RPCs', async () => {
+    mockRpc
+      .mockResolvedValueOnce({ data: { id: 'task-1', status: 'todo' }, error: null })
+      .mockResolvedValueOnce({
+        data: { task_id: 'task-1', primary_assignee_id: 'u-1', collaborator_ids: ['u-2'] },
+        error: null,
+      })
+      .mockResolvedValueOnce({ data: { id: 'task-1', status: 'blocked' }, error: null })
+      .mockResolvedValueOnce({ data: { id: 'task-1', status: 'archived' }, error: null })
+      .mockResolvedValueOnce({ data: null, error: null });
+
+    await createTask({
+      project_id: 'proj-1',
+      title: 'Build API',
+      description: 'Auth endpoints',
+      primary_assignee_id: 'u-1',
+      collaborator_ids: ['u-2'],
+      priority: 'high',
+      created_by: 'u-mgr',
+    });
+    expect(mockRpc).toHaveBeenNthCalledWith(1, 'create_project_task', {
+      p_project_id: 'proj-1',
+      p_title: 'Build API',
+      p_description: 'Auth endpoints',
+      p_primary_assignee_id: 'u-1',
+      p_secondary_assignee_ids: ['u-2'],
+      p_priority: 'high',
+      p_estimated_minutes: null,
+      p_due_date: null,
+      p_status: 'todo',
+    });
+
+    await assignTaskMembers({
+      task_id: 'task-1',
+      primary_assignee_id: 'u-1',
+      collaborator_ids: ['u-2'],
+      note: 'Sprint 4 owner',
+    });
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'assign_task_members', {
+      p_task_id: 'task-1',
+      p_primary_assignee_id: 'u-1',
+      p_secondary_assignee_ids: ['u-2'],
+      p_note: 'Sprint 4 owner',
+    });
+
+    await updateTask('task-1', { status: 'blocked', blocked_reason: 'Waiting for schema review' });
+    expect(mockRpc).toHaveBeenNthCalledWith(3, 'update_task_status', {
+      p_task_id: 'task-1',
+      p_status: 'blocked',
+      p_blocked_reason: 'Waiting for schema review',
+    });
+
+    await updateTask('task-1', { status: 'archived' });
+    expect(mockRpc).toHaveBeenNthCalledWith(4, 'archive_task', {
+      p_task_id: 'task-1',
+    });
+
+    await deleteTask('task-1');
+    expect(mockRpc).toHaveBeenNthCalledWith(5, 'delete_task', {
+      p_task_id: 'task-1',
+    });
+
+    await expect(updateTask('task-1', {})).rejects.toThrow(
+      /Direct table updates to task metadata are disabled/i,
+    );
+  });
+
+  it('supports nullable project_id on createManualTimeEntry and sets p_set_project_null on updateTimeEntry', async () => {
+    const entryChain = {
+      eq: () => entryChain,
+      is: () => entryChain,
+      single: () =>
+        Promise.resolve({
+          data: {
+            id: 'entry-adhoc',
+            project_id: null,
+            task_id: null,
+            description: 'Verbal coordination with design team',
+          },
+          error: null,
+        }),
+    };
+    mockSelect.mockReturnValue(entryChain);
+    mockRpc.mockResolvedValue({ data: { id: 'entry-adhoc' }, error: null });
+
+    await createManualTimeEntry({
+      company_id: 'comp-1',
+      user_id: 'u-1',
+      project_id: null,
+      description: 'Verbal coordination with design team',
+      work_date: '2026-12-05',
+      start_time: '09:30',
+      end_time: '10:30',
+    });
+
+    expect(mockRpc).toHaveBeenNthCalledWith(
+      1,
+      'create_manual_time_entry',
+      expect.objectContaining({
+        p_project_id: null,
+        p_task_id: null,
+        p_company_id: 'comp-1',
+      }),
+    );
+
+    await updateTimeEntry('entry-adhoc', {
+      project_id: null,
+      task_id: null,
+      description: 'Updated ad-hoc verbal discussion summary',
+    });
+
+    expect(mockRpc).toHaveBeenNthCalledWith(2, 'update_time_entry', {
+      p_entry_id: 'entry-adhoc',
+      p_project_id: null,
+      p_task_id: null,
+      p_set_task_null: true,
+      p_description: 'Updated ad-hoc verbal discussion summary',
+      p_started_at: null,
+      p_ended_at: null,
+      p_set_project_null: true,
+    });
+  });
+
+  it('calls workday workflow configuration, start/end, missed EOD, late submission, and reporting RPCs', async () => {
+    mockRpc.mockResolvedValue({ data: { ok: true }, error: null });
+
+    await configureCompanyWorkdayWorkflow('comp-1', true);
+    expect(mockRpc).toHaveBeenCalledWith('configure_company_workday_workflow', {
+      p_company_id: 'comp-1',
+      p_enabled: true,
+    });
+
+    await getMyWorkdayStatus('comp-1', '2026-12-05');
+    expect(mockRpc).toHaveBeenCalledWith('get_my_workday_status', {
+      p_company_id: 'comp-1',
+      p_work_date: '2026-12-05',
+    });
+
+    await startWorkday('comp-1');
+    expect(mockRpc).toHaveBeenCalledWith('start_workday', { p_company_id: 'comp-1' });
+
+    await endWorkday({
+      company_id: 'comp-1',
+      daily_summary: 'Completed all sprint deliverables today',
+    });
+    expect(mockRpc).toHaveBeenCalledWith('end_workday', {
+      p_company_id: 'comp-1',
+      p_eod_summary: 'Completed all sprint deliverables today',
+      p_work_date: null,
+    });
+
+    await markWorkdayMissedEod({
+      company_id: 'comp-1',
+      target_user_id: 'u-2',
+      work_date: '2026-12-04',
+      reason: 'Forgot EOD',
+    });
+    expect(mockRpc).toHaveBeenCalledWith('mark_workday_missed_eod', {
+      p_company_id: 'comp-1',
+      p_target_user_id: 'u-2',
+      p_work_date: '2026-12-04',
+      p_reason: 'Forgot EOD',
+    });
+
+    await submitLateWorkdaySummary({
+      workday_id: 'wd-1',
+      daily_summary: 'Finished verification scripts for 005',
+      late_reason: 'Power outage at EOD',
+    });
+    expect(mockRpc).toHaveBeenCalledWith('submit_late_workday_summary', {
+      p_workday_id: 'wd-1',
+      p_eod_summary: 'Finished verification scripts for 005',
+      p_late_note: 'Power outage at EOD',
+    });
+
+    await getCompanyWorkdays({ company_id: 'comp-1', start_date: '2026-12-01', end_date: '2026-12-05' });
+    expect(mockRpc).toHaveBeenCalledWith('get_company_workdays', {
+      p_company_id: 'comp-1',
+      p_start_date: '2026-12-01',
+      p_end_date: '2026-12-05',
+    });
+
+    await getTaskProgressSummary('task-1');
+    expect(mockRpc).toHaveBeenCalledWith('get_task_progress_summary', { p_task_id: 'task-1' });
   });
 });

@@ -1,20 +1,27 @@
-import type { TimeEntry } from '@/types/database';
+import type { TimeEntry, TimeEntryWithRelations } from '@/types/database';
 
 export const DEFAULT_TIMEZONE = 'Asia/Kolkata';
 const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 (India Standard Time, no DST)
 
-/**
- * Returns YYYY-MM-DD in Asia/Kolkata timezone for a given Date or ISO timestamp.
- */
-export function getISTDateString(input: Date | string = new Date()): string {
-  const date = typeof input === 'string' ? new Date(input) : input;
+export function getCompanyDateString(
+  input: Date | string | number = new Date(),
+  timeZone: string = DEFAULT_TIMEZONE,
+): string {
+  const date = input instanceof Date ? input : new Date(input);
   const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: DEFAULT_TIMEZONE,
+    timeZone: timeZone || DEFAULT_TIMEZONE,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
   });
   return formatter.format(date);
+}
+
+/**
+ * Returns YYYY-MM-DD in Asia/Kolkata timezone for a given Date or ISO timestamp.
+ */
+export function getISTDateString(input: Date | string = new Date()): string {
+  return getCompanyDateString(input, DEFAULT_TIMEZONE);
 }
 
 /**
@@ -190,4 +197,190 @@ export function computeEffectiveSeconds(
   const resumedMs = entry.last_resumed_at ? new Date(entry.last_resumed_at).getTime() : serverNowMs;
   const deltaSeconds = Math.max(0, Math.floor((serverNowMs - resumedMs) / 1000));
   return Math.max(0, (entry.accumulated_seconds || 0) + deltaSeconds);
+}
+
+const tzPartsFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getTzPartsFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = tzPartsFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    tzPartsFormatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getTimeZoneOffsetMs(utcMs: number, timeZone: string): number {
+  if (timeZone === DEFAULT_TIMEZONE) return IST_OFFSET_MS;
+  if (timeZone === 'UTC') return 0;
+  const parts = getTzPartsFormatter(timeZone).formatToParts(new Date(utcMs));
+  const map: Record<string, number> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = Number(p.value);
+  }
+  const hour = map.hour === 24 ? 0 : (map.hour ?? 0);
+  const localAsUtcMs = Date.UTC(
+    map.year ?? 1970,
+    (map.month ?? 1) - 1,
+    map.day ?? 1,
+    hour,
+    map.minute ?? 0,
+    map.second ?? 0,
+    0,
+  );
+  return localAsUtcMs - utcMs;
+}
+
+function localMidnightToUtcMs(dateStr: string, timeZone: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const targetUtc = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  if (timeZone === DEFAULT_TIMEZONE) return targetUtc - IST_OFFSET_MS;
+  if (timeZone === 'UTC') return targetUtc;
+  const guess1 = targetUtc - getTimeZoneOffsetMs(targetUtc, timeZone);
+  const offset2 = getTimeZoneOffsetMs(guess1, timeZone);
+  return targetUtc - offset2;
+}
+
+/**
+ * Returns exact `[dayStartMs, dayEndMs)` UTC epoch bounds for a calendar date in the given IANA timezone.
+ */
+export function getCompanyDayBoundsMs(
+  dateStr: string,
+  timeZone: string = DEFAULT_TIMEZONE,
+): { dayStartMs: number; dayEndMs: number } {
+  const tz = timeZone || DEFAULT_TIMEZONE;
+  const dayStartMs = localMidnightToUtcMs(dateStr, tz);
+  const dayEndMs = localMidnightToUtcMs(addDaysToDateString(dateStr, 1), tz);
+  return { dayStartMs, dayEndMs };
+}
+
+export interface DailyWorkAndBreakTotals {
+  workSeconds: number;
+  breakSeconds: number;
+}
+
+/**
+ * Splits entries and their break sessions across company-timezone `[dayStartMs, dayEndMs)` windows,
+ * matching PG17 `get_daily_working_summary`, `recalculate_workday_totals`, and `get_company_workdays`.
+ */
+export function aggregateEntriesByCalendarDay(
+  entries: ReadonlyArray<
+    Pick<
+      TimeEntryWithRelations,
+      | 'work_date'
+      | 'status'
+      | 'started_at'
+      | 'ended_at'
+      | 'last_resumed_at'
+      | 'accumulated_seconds'
+      | 'duration_seconds'
+      | 'break_seconds'
+      | 'break_sessions'
+    >
+  >,
+  days: ReadonlyArray<string>,
+  serverNowMs: number = Date.now(),
+  timeZone: string = DEFAULT_TIMEZONE,
+): Map<string, DailyWorkAndBreakTotals> {
+  const result = new Map<string, DailyWorkAndBreakTotals>();
+  if (days.length === 0) return result;
+
+  const dayWindows = days.map((day) => {
+    const { dayStartMs, dayEndMs } = getCompanyDayBoundsMs(day, timeZone);
+    result.set(day, { workSeconds: 0, breakSeconds: 0 });
+    return { day, dayStartMs, dayEndMs };
+  });
+
+  for (const entry of entries) {
+    const netTotal = computeEffectiveSeconds(entry, serverNowMs);
+    const activeSessions = (entry.break_sessions ?? []).filter((bs) => !bs.deleted_at);
+
+    let closedBreaksSec = 0;
+    let activeBreakSec = 0;
+    const breakWindows: Array<{ startMs: number; endMs: number }> = [];
+
+    for (const bs of activeSessions) {
+      const bStart = new Date(bs.started_at).getTime();
+      const bEnd = bs.ended_at ? new Date(bs.ended_at).getTime() : Math.max(bStart, serverNowMs);
+      if (!Number.isFinite(bStart) || !Number.isFinite(bEnd) || bEnd <= bStart) continue;
+      breakWindows.push({ startMs: bStart, endMs: bEnd });
+      const bSec = Math.max(0, Math.floor((bEnd - bStart) / 1000));
+      if (bs.ended_at) {
+        closedBreaksSec += bs.duration_seconds > 0 ? bs.duration_seconds : bSec;
+      } else {
+        activeBreakSec += bSec;
+      }
+    }
+
+    const recordedClosedBreakSec = Math.max(0, entry.break_seconds ?? 0);
+    const totalBreakForEntry =
+      closedBreaksSec + activeBreakSec + Math.max(0, recordedClosedBreakSec - closedBreaksSec);
+
+    if (!entry.started_at) {
+      const target = result.get(entry.work_date);
+      if (target) {
+        target.workSeconds += netTotal;
+        target.breakSeconds += totalBreakForEntry;
+      }
+      continue;
+    }
+
+    const entryStartMs = new Date(entry.started_at).getTime();
+    const entryEndMs = entry.ended_at
+      ? Math.max(entryStartMs, new Date(entry.ended_at).getTime())
+      : entry.status === 'running'
+        ? Math.max(entryStartMs, serverNowMs)
+        : Math.max(entryStartMs, entry.last_resumed_at ? new Date(entry.last_resumed_at).getTime() : entryStartMs);
+
+    if (!Number.isFinite(entryStartMs) || !Number.isFinite(entryEndMs) || entryEndMs <= entryStartMs) {
+      const target = result.get(entry.work_date);
+      if (target) {
+        target.workSeconds += netTotal;
+        target.breakSeconds += totalBreakForEntry;
+      }
+      continue;
+    }
+
+    for (const { day, dayStartMs, dayEndMs } of dayWindows) {
+      if (entryEndMs <= dayStartMs || entryStartMs >= dayEndMs) continue;
+      const target = result.get(day)!;
+
+      // Entire interval sits inside one calendar day: preserve exact net/break totals without rounding drift
+      if (entryStartMs >= dayStartMs && entryEndMs <= dayEndMs) {
+        target.workSeconds += netTotal;
+        target.breakSeconds += totalBreakForEntry;
+        continue;
+      }
+
+      const clampedStart = Math.max(entryStartMs, dayStartMs);
+      const clampedEnd = Math.min(entryEndMs, dayEndMs);
+      const grossOverlapSec = Math.max(0, Math.floor((clampedEnd - clampedStart) / 1000));
+
+      let breakOverlapSec = 0;
+      for (const bw of breakWindows) {
+        if (bw.startMs < clampedEnd && bw.endMs > clampedStart) {
+          breakOverlapSec += Math.max(
+            0,
+            Math.floor((Math.min(bw.endMs, clampedEnd) - Math.max(bw.startMs, clampedStart)) / 1000),
+          );
+        }
+      }
+      breakOverlapSec = Math.min(grossOverlapSec, breakOverlapSec);
+
+      const dayWorkSec = Math.min(netTotal, Math.max(0, grossOverlapSec - breakOverlapSec));
+      target.workSeconds += dayWorkSec;
+      target.breakSeconds += breakOverlapSec;
+    }
+  }
+
+  return result;
 }

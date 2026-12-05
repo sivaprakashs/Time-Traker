@@ -452,3 +452,38 @@ export function formatBreakCategoriesSummary(
 
   return parts.join('; ');
 }
+
+export const MIN_WORK_SUMMARY_LENGTH = 15;
+
+export interface WorkSummaryValidation {
+  valid: boolean;
+  trimmed: string;
+  length: number;
+  error: string | null;
+}
+
+/**
+ * Validates Migration 005's mandatory >=15-character trimmed work/EOD summary rule.
+ */
+export function validateWorkSummary(
+  value: string | null | undefined,
+  fieldLabel: string = 'Summary',
+  minLength: number = MIN_WORK_SUMMARY_LENGTH,
+): WorkSummaryValidation {
+  const trimmed = (value ?? '').trim();
+  const length = trimmed.length;
+  if (length < minLength) {
+    return {
+      valid: false,
+      trimmed,
+      length,
+      error: `${fieldLabel} must be at least ${minLength} characters (currently ${length}).`,
+    };
+  }
+  return {
+    valid: true,
+    trimmed,
+    length,
+    error: null,
+  };
+}

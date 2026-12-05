@@ -3,7 +3,11 @@ import { Loader2, Moon, Sun } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useTheme } from '@/contexts/ThemeContext';
 import { useToast } from '@/components/ui/toast';
-import { updateTeamMemberProfile } from '@/services/api';
+import {
+  configureCompanyWorkdayWorkflow,
+  getMyWorkdayStatus,
+  updateTeamMemberProfile,
+} from '@/services/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -11,9 +15,18 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 
 export function SettingsPage() {
-  const { user, profile, activeCompanyId, activeRole, refreshProfile, updatePassword } = useAuth();
+  const { user, profile, activeCompanyId, activeRole, activeWorkspace, refreshProfile, updatePassword } =
+    useAuth();
   const { theme, toggleTheme } = useTheme();
   const { toast } = useToast();
+
+  const isCompanyAdmin = activeRole === 'owner' || activeRole === 'admin';
+  const [workdayWorkflowEnabled, setWorkdayWorkflowEnabled] = useState<boolean>(
+    Boolean(activeWorkspace?.workday_workflow_enabled),
+  );
+  const [workflowLoadedCompanyId, setWorkflowLoadedCompanyId] = useState<string | null>(null);
+  const loadingWorkflow = Boolean(activeCompanyId && workflowLoadedCompanyId !== activeCompanyId);
+  const [savingWorkflow, setSavingWorkflow] = useState(false);
 
   const [fullName, setFullName] = useState(profile?.full_name ?? '');
   const [department, setDepartment] = useState(profile?.department ?? '');
@@ -31,6 +44,51 @@ export function SettingsPage() {
       setJobTitle(profile.job_title);
     }
   }, [profile]);
+
+  useEffect(() => {
+    if (!activeCompanyId) return;
+    let cancelled = false;
+    getMyWorkdayStatus(activeCompanyId)
+      .then((res) => {
+        if (!cancelled) setWorkdayWorkflowEnabled(Boolean(res.workday_workflow_enabled));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkdayWorkflowEnabled(Boolean(activeWorkspace?.workday_workflow_enabled));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setWorkflowLoadedCompanyId(activeCompanyId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCompanyId, activeWorkspace?.workday_workflow_enabled]);
+
+  const handleToggleWorkdayWorkflow = async () => {
+    if (!activeCompanyId || !isCompanyAdmin) return;
+    setSavingWorkflow(true);
+    try {
+      const nextValue = !workdayWorkflowEnabled;
+      const res = await configureCompanyWorkdayWorkflow(activeCompanyId, nextValue);
+      setWorkdayWorkflowEnabled(res.workday_workflow_enabled);
+      await refreshProfile();
+      toast({
+        title: res.workday_workflow_enabled
+          ? 'Workday accountability workflow enabled'
+          : 'Workday accountability workflow disabled',
+        variant: 'success',
+      });
+    } catch (err) {
+      toast({
+        title: 'Could not update workday workflow',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setSavingWorkflow(false);
+    }
+  };
 
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -176,6 +234,41 @@ export function SettingsPage() {
           </Button>
         </CardContent>
       </Card>
+
+      {isCompanyAdmin && (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-sm font-semibold">Workday Accountability Workflow</CardTitle>
+                <CardDescription className="text-xs">
+                  Require team members in this workspace to start their workday before timing work and submit a daily summary at end of day.
+                </CardDescription>
+              </div>
+              <Badge variant={workdayWorkflowEnabled ? 'success' : 'secondary'}>
+                {workdayWorkflowEnabled ? 'Enabled' : 'Disabled'}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="flex items-center justify-between gap-4">
+            <div className="text-xs text-muted-foreground">
+              {workdayWorkflowEnabled
+                ? 'Active: employees must click Start Workday and submit EOD daily summaries (15+ characters).'
+                : 'Optional: employees can start work sessions directly without daily Start/End Workday steps.'}
+            </div>
+            <Button
+              type="button"
+              variant={workdayWorkflowEnabled ? 'outline' : 'default'}
+              size="sm"
+              disabled={loadingWorkflow || savingWorkflow}
+              onClick={handleToggleWorkdayWorkflow}
+            >
+              {savingWorkflow && <Loader2 className="h-4 w-4 animate-spin" />}
+              {workdayWorkflowEnabled ? 'Disable Workflow' : 'Enable Workflow'}
+            </Button>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>

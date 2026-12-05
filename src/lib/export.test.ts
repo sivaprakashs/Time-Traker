@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { validateWorkSummary } from '@/lib/breaks';
 import {
   buildCsvContent,
   buildExcelExportSheets,
   buildExportRows,
 } from '@/lib/export';
-import type { BreakSession, TimeEntryWithRelations } from '@/types/database';
+import type {
+  BreakSession,
+  TaskProgressSummaryRow,
+  TimeEntryWithRelations,
+  WorkdayRosterEntry,
+} from '@/types/database';
 
 function makeSession(overrides: Partial<BreakSession>): BreakSession {
   return {
@@ -228,5 +234,139 @@ describe('Timesheet export break columns and Excel summary sheets', () => {
         Break_Hours_Decimal: 0.25,
       },
     ]);
+  });
+});
+
+describe('Migration 005 accountability exports & summary validation', () => {
+  const nowMs = new Date('2026-12-03T10:10:00.000Z').getTime();
+
+  const roster: WorkdayRosterEntry[] = [
+    {
+      workday_id: 'wd-1',
+      company_id: 'comp-1',
+      user_id: 'user-1',
+      full_name: 'Alice Johnson',
+      role: 'employee',
+      work_date: '2026-12-03',
+      status: 'submitted',
+      is_persisted: true,
+      started_at: '2026-12-03T04:00:00.000Z',
+      submitted_at: '2026-12-03T12:05:00.000Z',
+      late_submitted_at: null,
+      total_work_seconds: 10800,
+      total_break_seconds: 2100,
+      eod_summary: 'Completed API endpoints and unit test suite.',
+      missed_reason: '',
+    },
+  ];
+
+  const tasks: TaskProgressSummaryRow[] = [
+    {
+      task_id: 'task-1',
+      project_id: 'proj-1',
+      project_name: 'Core Platform',
+      title: 'Auth RLS',
+      description: 'Harden RPC grants',
+      status: 'in_progress',
+      priority: 'high',
+      estimated_minutes: 240,
+      due_date: '2026-12-10',
+      blocked_reason: null,
+      primary_assignee_id: 'user-1',
+      primary_assignee_name: 'Alice Johnson',
+      collaborator_names: ['Bob Smith'],
+      collaborator_ids: ['user-2'],
+      logged_seconds: 10800,
+      break_seconds: 2100,
+      entries_count: 1,
+      active_timers_count: 0,
+      updated_at: '2026-12-03T10:00:00.000Z',
+    },
+  ];
+
+  const entries: TimeEntryWithRelations[] = [
+    {
+      id: 'entry-task',
+      user_id: 'user-1',
+      project_id: 'proj-1',
+      task_id: 'task-1',
+      description: 'Completed Auth RLS checks and regressions',
+      status: 'completed',
+      entry_type: 'timer',
+      work_date: '2026-12-03',
+      started_at: '2026-12-03T04:30:00.000Z',
+      last_resumed_at: null,
+      ended_at: '2026-12-03T07:30:00.000Z',
+      accumulated_seconds: 10800,
+      duration_seconds: 10800,
+      break_seconds: 0,
+      created_at: '2026-12-03T04:30:00.000Z',
+      updated_at: '2026-12-03T07:30:00.000Z',
+      project: { id: 'proj-1', name: 'Core Platform', code: 'CORE', color: '#2563eb' },
+      task: { id: 'task-1', title: 'Auth RLS', status: 'in_progress' },
+      profile: { id: 'user-1', full_name: 'Alice Johnson', email: 'alice@example.com', department: 'Engineering' },
+      break_sessions: [],
+    },
+    {
+      id: 'entry-adhoc',
+      user_id: 'user-2',
+      project_id: null,
+      task_id: null,
+      description: 'Ad-hoc standup & architecture alignment',
+      status: 'completed',
+      entry_type: 'manual',
+      work_date: '2026-12-03',
+      started_at: '2026-12-03T08:00:00.000Z',
+      last_resumed_at: null,
+      ended_at: '2026-12-03T09:00:00.000Z',
+      accumulated_seconds: 3600,
+      duration_seconds: 3600,
+      break_seconds: 0,
+      created_at: '2026-12-03T08:00:00.000Z',
+      updated_at: '2026-12-03T09:00:00.000Z',
+      project: null,
+      task: null,
+      profile: { id: 'user-2', full_name: 'Bob Smith', email: 'bob@example.com', department: 'Design' },
+      break_sessions: [],
+    },
+  ];
+
+  it('adds accountability columns to CSV and builds Workday & Task Accountability Excel sheets when context is provided', () => {
+    const csv = buildCsvContent(entries, nowMs, { roster, tasks });
+    const lines = csv.replace(/^\uFEFF/, '').split('\r\n');
+
+    expect(lines[0]).toContain(
+      'Break_Categories,Session_Category,Workday_Status,Primary_Assignee,Collaborators,Task_Status,Blocked_Reason',
+    );
+    expect(lines[1]).toContain('Task-Bound,submitted,Alice Johnson,Bob Smith,in_progress');
+    expect(lines[2]).toContain('Verbal / Ad-Hoc');
+
+    const sheets = buildExcelExportSheets(entries, nowMs, { roster, tasks });
+    expect(sheets.workdayAccountability).toHaveLength(1);
+    expect(sheets.workdayAccountability[0]).toMatchObject({
+      Employee: 'Alice Johnson',
+      Workday_Status: 'submitted',
+      Work_Hours_Decimal: 3,
+    });
+    expect(sheets.taskAccountability).toHaveLength(1);
+    expect(sheets.taskAccountability[0]).toMatchObject({
+      Task: 'Auth RLS',
+      Primary_Assignee: 'Alice Johnson',
+      Collaborators: 'Bob Smith',
+      Logged_Hours_Decimal: 3,
+    });
+  });
+
+  it('validates the mandatory 15-character trimmed summary boundary', () => {
+    expect(validateWorkSummary('   short text   ').valid).toBe(false);
+    expect(validateWorkSummary('              ').valid).toBe(false);
+    expect(validateWorkSummary('12345678901234').length).toBe(14);
+    expect(validateWorkSummary('12345678901234').valid).toBe(false);
+    expect(validateWorkSummary('  123456789012345  ')).toEqual({
+      valid: true,
+      trimmed: '123456789012345',
+      length: 15,
+      error: null,
+    });
   });
 });

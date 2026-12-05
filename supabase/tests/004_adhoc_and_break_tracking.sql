@@ -148,9 +148,26 @@ BEGIN
   VALUES (v_company.id, 'Assigned Project', 'PRJ-01', v_owner_id, 'active')
   RETURNING id INTO v_project_id;
 
-  INSERT INTO public.tasks (company_id, project_id, title, created_by)
-  VALUES (v_company.id, v_project_id, 'Task Alpha', v_owner_id)
-  RETURNING id INTO v_task_id;
+  IF to_regprocedure('public.create_project_task(uuid,text,text,uuid,uuid[],text,integer,date,text)') IS NOT NULL THEN
+    PERFORM public.set_project_members(v_project_id, ARRAY[v_owner_id]);
+    v_task_id := (
+      public.create_project_task(
+        v_project_id,
+        'Task Alpha',
+        'Baseline Migration 004 task fixture',
+        v_owner_id,
+        ARRAY[]::uuid[],
+        'medium',
+        NULL,
+        NULL,
+        'todo'
+      )
+    ).id;
+  ELSE
+    INSERT INTO public.tasks (company_id, project_id, title, created_by)
+    VALUES (v_company.id, v_project_id, 'Task Alpha', v_owner_id)
+    RETURNING id INTO v_task_id;
+  END IF;
   RESET ROLE;
 
   PERFORM pg_temp.act_as(v_other_owner_id);
@@ -266,7 +283,15 @@ BEGIN
 
   PERFORM pg_temp.act_as(v_emp_id);
   SET LOCAL ROLE authenticated;
-  SELECT * INTO v_entry FROM public.start_timer(NULL, NULL, '', v_company_id);
+  SELECT * INTO v_entry FROM public.start_timer(
+    NULL,
+    NULL,
+    CASE WHEN to_regprocedure('public.start_work_session(uuid,uuid,text,uuid)') IS NOT NULL
+      THEN 'Emergency hotfix started'
+      ELSE ''
+    END,
+    v_company_id
+  );
   RESET ROLE;
   PERFORM pg_temp.assert_true(v_entry.project_id IS NULL AND v_entry.status = 'running', 'A10_adhoc_timer_starts_cleanly');
 

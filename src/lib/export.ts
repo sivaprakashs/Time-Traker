@@ -12,7 +12,51 @@ import {
   formatISTDate,
   formatISTTime,
 } from '@/lib/timezone';
-import type { TimeEntryWithRelations } from '@/types/database';
+import type {
+  EmployeeWorkday,
+  TaskProgressSummaryRow,
+  TimeEntryWithRelations,
+  WorkdayRosterEntry,
+} from '@/types/database';
+
+export interface ExportAccountabilityContext {
+  workdayByUserDate?: ReadonlyMap<string, Pick<WorkdayRosterEntry | EmployeeWorkday, 'status'>>;
+  taskById?: ReadonlyMap<string, TaskProgressSummaryRow>;
+  roster?: ReadonlyArray<WorkdayRosterEntry>;
+  tasks?: ReadonlyArray<TaskProgressSummaryRow>;
+}
+
+export interface WorkdayAccountabilityExportRow {
+  Date: string;
+  Employee: string;
+  Role: string;
+  Workday_Status: string;
+  Started_IST: string;
+  Submitted_IST: string;
+  Late_Submitted_IST: string;
+  Work_HMS: string;
+  Work_Hours_Decimal: number;
+  Break_HMS: string;
+  EOD_Summary: string;
+  Missed_Reason: string;
+}
+
+export interface TaskAccountabilityExportRow {
+  Project: string;
+  Task: string;
+  Status: string;
+  Priority: string;
+  Primary_Assignee: string;
+  Collaborators: string;
+  Due_Date: string;
+  Estimated_Hours: string;
+  Logged_HMS: string;
+  Logged_Hours_Decimal: number;
+  Break_HMS: string;
+  Entries: number;
+  Active_Timers: number;
+  Blocked_Reason: string;
+}
 
 export interface ExportRow {
   Date: string;
@@ -31,6 +75,12 @@ export interface ExportRow {
   Break_Hours_Decimal: number;
   Break_Count: number;
   Break_Categories: string;
+  Session_Category?: string;
+  Workday_Status?: string;
+  Primary_Assignee?: string;
+  Collaborators?: string;
+  Task_Status?: string;
+  Blocked_Reason?: string;
 }
 
 export interface EmployeeExportRow {
@@ -64,8 +114,31 @@ export interface BreakCategoryExportRow {
 export function buildExportRows(
   entries: TimeEntryWithRelations[],
   serverNowMs: number = Date.now(),
+  accountability?: ExportAccountabilityContext,
 ): ExportRow[] {
   const breakSummary = summarizeEntriesBreaks(entries, serverNowMs);
+  const workdayLookup = new Map<string, string>();
+  if (accountability?.workdayByUserDate) {
+    accountability.workdayByUserDate.forEach((wd, key) => {
+      workdayLookup.set(key, wd.status);
+    });
+  }
+  if (accountability?.roster) {
+    for (const row of accountability.roster) {
+      workdayLookup.set(`${row.user_id}:${row.work_date}`, row.status);
+    }
+  }
+  const taskLookup = new Map<string, TaskProgressSummaryRow>();
+  if (accountability?.taskById) {
+    accountability.taskById.forEach((t, key) => {
+      taskLookup.set(key, t);
+    });
+  }
+  if (accountability?.tasks) {
+    for (const t of accountability.tasks) {
+      taskLookup.set(t.task_id, t);
+    }
+  }
 
   return entries.map((entry) => {
     const secs = computeEffectiveSeconds(entry, serverNowMs);
@@ -75,7 +148,7 @@ export function buildExportRows(
       ? formatBreakCategoriesSummary(entryBreak.categories, entryBreak.unattributedSeconds)
       : '';
 
-    return {
+    const baseRow: ExportRow = {
       Date: formatISTDate(entry.work_date),
       Employee: entry.profile?.full_name || entry.profile?.email || 'Self',
       Email: entry.profile?.email || '',
@@ -93,6 +166,31 @@ export function buildExportRows(
       Break_Count: entryBreak?.breakCount ?? 0,
       Break_Categories: categoryText || '—',
     };
+
+    if (!accountability) {
+      return baseRow;
+    }
+
+    const sessionCategory = entry.task_id
+      ? 'Task-Bound'
+      : entry.project_id
+        ? 'Project General'
+        : 'Verbal / Ad-Hoc';
+    const taskMeta = entry.task_id ? taskLookup.get(entry.task_id) : undefined;
+    const workdayStatus = workdayLookup.get(`${entry.user_id}:${entry.work_date}`) ?? '—';
+
+    return {
+      ...baseRow,
+      Session_Category: sessionCategory,
+      Workday_Status: workdayStatus,
+      Primary_Assignee: taskMeta?.primary_assignee_name ?? '—',
+      Collaborators:
+        taskMeta && taskMeta.collaborator_names.length > 0
+          ? taskMeta.collaborator_names.join('; ')
+          : '—',
+      Task_Status: taskMeta?.status ?? entry.task?.status ?? '—',
+      Blocked_Reason: taskMeta?.blocked_reason || '—',
+    };
   });
 }
 
@@ -107,8 +205,9 @@ function escapeCsvCell(value: string | number): string {
 export function buildCsvContent(
   entries: TimeEntryWithRelations[],
   serverNowMs: number = Date.now(),
+  accountability?: ExportAccountabilityContext,
 ): string {
-  const rows = buildExportRows(entries, serverNowMs);
+  const rows = buildExportRows(entries, serverNowMs, accountability);
   const headers: (keyof ExportRow)[] = [
     'Date',
     'Employee',
@@ -128,9 +227,20 @@ export function buildCsvContent(
     'Break_Categories',
   ];
 
+  if (accountability) {
+    headers.push(
+      'Session_Category',
+      'Workday_Status',
+      'Primary_Assignee',
+      'Collaborators',
+      'Task_Status',
+      'Blocked_Reason',
+    );
+  }
+
   const lines = [
     headers.join(','),
-    ...rows.map((row) => headers.map((h) => escapeCsvCell(row[h])).join(',')),
+    ...rows.map((row) => headers.map((h) => escapeCsvCell(row[h] ?? '')).join(',')),
   ];
 
   return `\uFEFF${lines.join('\r\n')}`;
@@ -140,8 +250,9 @@ export function exportEntriesToCSV(
   entries: TimeEntryWithRelations[],
   filenamePrefix: string,
   serverNowMs: number = Date.now(),
+  accountability?: ExportAccountabilityContext,
 ): void {
-  const csvContent = buildCsvContent(entries, serverNowMs);
+  const csvContent = buildCsvContent(entries, serverNowMs, accountability);
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -153,16 +264,80 @@ export function exportEntriesToCSV(
   URL.revokeObjectURL(url);
 }
 
+export function buildWorkdayAccountabilityRows(
+  roster: ReadonlyArray<WorkdayRosterEntry>,
+): WorkdayAccountabilityExportRow[] {
+  return roster.map((row) => ({
+    Date: formatISTDate(row.work_date),
+    Employee: row.full_name || 'Unknown',
+    Role: row.role,
+    Workday_Status: row.late_submitted_at ? 'late_submitted' : row.status,
+    Started_IST: formatISTTime(row.started_at),
+    Submitted_IST: formatISTTime(row.submitted_at),
+    Late_Submitted_IST: formatISTTime(row.late_submitted_at),
+    Work_HMS: formatDurationHMS(row.total_work_seconds),
+    Work_Hours_Decimal: Number(formatHoursDecimal(row.total_work_seconds)),
+    Break_HMS: formatDurationHMS(row.total_break_seconds),
+    EOD_Summary: row.eod_summary || '—',
+    Missed_Reason: row.missed_reason || '—',
+  }));
+}
+
+export function buildTaskAccountabilityRows(
+  tasks: ReadonlyArray<TaskProgressSummaryRow>,
+): TaskAccountabilityExportRow[] {
+  return tasks.map((t) => ({
+    Project: t.project_name,
+    Task: t.title,
+    Status: t.status,
+    Priority: t.priority,
+    Primary_Assignee: t.primary_assignee_name || '—',
+    Collaborators: t.collaborator_names.length > 0 ? t.collaborator_names.join('; ') : '—',
+    Due_Date: t.due_date || '—',
+    Estimated_Hours: t.estimated_minutes != null ? (t.estimated_minutes / 60).toFixed(2) : '—',
+    Logged_HMS: formatDurationHMS(t.logged_seconds),
+    Logged_Hours_Decimal: Number(formatHoursDecimal(t.logged_seconds)),
+    Break_HMS: formatDurationHMS(t.break_seconds),
+    Entries: t.entries_count,
+    Active_Timers: t.active_timers_count,
+    Blocked_Reason: t.blocked_reason || '—',
+  }));
+}
+
 export function buildExcelExportSheets(
   entries: TimeEntryWithRelations[],
-  serverNowMs: number = Date.now(),
+  serverNowMs?: number,
 ): {
   timeEntries: ExportRow[];
   byEmployee: EmployeeExportRow[];
   byProject: ProjectExportRow[];
   byBreakCategory: BreakCategoryExportRow[];
+};
+export function buildExcelExportSheets(
+  entries: TimeEntryWithRelations[],
+  serverNowMs: number,
+  accountability: ExportAccountabilityContext,
+): {
+  timeEntries: ExportRow[];
+  byEmployee: EmployeeExportRow[];
+  byProject: ProjectExportRow[];
+  byBreakCategory: BreakCategoryExportRow[];
+  workdayAccountability: WorkdayAccountabilityExportRow[];
+  taskAccountability: TaskAccountabilityExportRow[];
+};
+export function buildExcelExportSheets(
+  entries: TimeEntryWithRelations[],
+  serverNowMs: number = Date.now(),
+  accountability?: ExportAccountabilityContext,
+): {
+  timeEntries: ExportRow[];
+  byEmployee: EmployeeExportRow[];
+  byProject: ProjectExportRow[];
+  byBreakCategory: BreakCategoryExportRow[];
+  workdayAccountability?: WorkdayAccountabilityExportRow[];
+  taskAccountability?: TaskAccountabilityExportRow[];
 } {
-  const timeEntries = buildExportRows(entries, serverNowMs);
+  const timeEntries = buildExportRows(entries, serverNowMs, accountability);
   const breakSummary = summarizeEntriesBreaks(entries, serverNowMs);
 
   const byEmployeeMap = new Map<
@@ -262,11 +437,21 @@ export function buildExcelExportSheets(
     });
   }
 
-  return {
+  const baseResult = {
     timeEntries,
     byEmployee,
     byProject,
     byBreakCategory,
+  };
+
+  if (!accountability) {
+    return baseResult;
+  }
+
+  return {
+    ...baseResult,
+    workdayAccountability: buildWorkdayAccountabilityRows(accountability.roster ?? []),
+    taskAccountability: buildTaskAccountabilityRows(accountability.tasks ?? []),
   };
 }
 
@@ -274,22 +459,30 @@ export function exportEntriesToExcel(
   entries: TimeEntryWithRelations[],
   filenamePrefix: string,
   serverNowMs: number = Date.now(),
+  accountability?: ExportAccountabilityContext,
 ): void {
-  const { timeEntries, byEmployee, byProject, byBreakCategory } = buildExcelExportSheets(
-    entries,
-    serverNowMs,
-  );
+  const sheets = accountability
+    ? buildExcelExportSheets(entries, serverNowMs, accountability)
+    : buildExcelExportSheets(entries, serverNowMs);
 
   const wb = XLSX.utils.book_new();
-  const wsEntries = XLSX.utils.json_to_sheet(timeEntries);
-  const wsEmployees = XLSX.utils.json_to_sheet(byEmployee);
-  const wsProjects = XLSX.utils.json_to_sheet(byProject);
-  const wsBreakCategories = XLSX.utils.json_to_sheet(byBreakCategory);
+  const wsEntries = XLSX.utils.json_to_sheet(sheets.timeEntries);
+  const wsEmployees = XLSX.utils.json_to_sheet(sheets.byEmployee);
+  const wsProjects = XLSX.utils.json_to_sheet(sheets.byProject);
+  const wsBreakCategories = XLSX.utils.json_to_sheet(sheets.byBreakCategory);
 
   XLSX.utils.book_append_sheet(wb, wsEntries, 'Time Entries');
   XLSX.utils.book_append_sheet(wb, wsEmployees, 'By Employee');
   XLSX.utils.book_append_sheet(wb, wsProjects, 'By Project');
   XLSX.utils.book_append_sheet(wb, wsBreakCategories, 'By Break Category');
+
+  if (accountability) {
+    const accSheets = buildExcelExportSheets(entries, serverNowMs, accountability);
+    const wsWorkdays = XLSX.utils.json_to_sheet(accSheets.workdayAccountability);
+    const wsTasks = XLSX.utils.json_to_sheet(accSheets.taskAccountability);
+    XLSX.utils.book_append_sheet(wb, wsWorkdays, 'Workday Accountability');
+    XLSX.utils.book_append_sheet(wb, wsTasks, 'Task Accountability');
+  }
 
   XLSX.writeFile(wb, `${filenamePrefix}.xlsx`);
 }

@@ -22,14 +22,25 @@ import {
 } from 'recharts';
 import { useAuth } from '@/contexts/AuthContext';
 import { useTimer } from '@/contexts/TimerContext';
-import { fetchTeamDashboardSummary, fetchTimeEntries } from '@/services/api';
+import { getEntryProjectLabel } from '@/lib/breaks';
 import {
+  attachBreakSessionsToEntries,
+  fetchProjectsBundle,
+  fetchTaskAssignees,
+  fetchTeamDashboardSummary,
+  fetchTimeEntries,
+  getMyWorkdayStatus,
+} from '@/services/api';
+import {
+  DEFAULT_TIMEZONE,
+  addDaysToDateString,
+  aggregateEntriesByCalendarDay,
   computeEffectiveSeconds,
   formatDurationHMS,
   formatDurationHuman,
   formatISTDate,
   formatISTTime,
-  getISTDateString,
+  getCompanyDateString,
   getISTDaysInRange,
   getISTMonthBounds,
   getISTWeekBounds,
@@ -45,19 +56,32 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import type { TeamDashboardSummary, TimeEntryWithRelations } from '@/types/database';
+import type {
+  TeamDashboardSummary,
+  TimeEntryWithRelations,
+  WorkdayStatusResponse,
+} from '@/types/database';
 
 export function DashboardPage() {
-  const { user, profile, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
-  const { activeTimer, elapsedSeconds, isOnBreak, breakElapsedSeconds } = useTimer();
+  const { user, profile, activeCompanyId, activeRole, activeWorkspace, isCompanyAdmin, getServerNowMs } = useAuth();
+  const { activeTimer, elapsedSeconds, isOnBreak } = useTimer();
 
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
   const [teamSummary, setTeamSummary] = useState<TeamDashboardSummary | null>(null);
+  const [workdayStatus, setWorkdayStatus] = useState<WorkdayStatusResponse | null>(null);
+  const [myTasksCount, setMyTasksCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const isAdmin = isCompanyAdmin;
-  const todayIST = getISTDateString();
+  const isSupervisor =
+    activeRole === 'owner' ||
+    activeRole === 'admin' ||
+    activeRole === 'manager' ||
+    activeRole === 'team_leader';
+  const companyTz = activeWorkspace?.company_timezone || DEFAULT_TIMEZONE;
+  const nowMs = getServerNowMs();
+  const todayIST = getCompanyDateString(nowMs, companyTz);
   const weekBounds = useMemo(() => getISTWeekBounds(todayIST), [todayIST]);
   const monthBounds = useMemo(() => getISTMonthBounds(todayIST), [todayIST]);
 
@@ -66,35 +90,60 @@ export function DashboardPage() {
     setLoading(true);
     setError(null);
     try {
-      const fetchStart =
+      const baseStart =
         weekBounds.start < monthBounds.start ? weekBounds.start : monthBounds.start;
+      const fetchStart = addDaysToDateString(baseStart, -1);
       const fetchEnd = weekBounds.end > monthBounds.end ? weekBounds.end : monthBounds.end;
 
-      const [entriesData, summaryData] = await Promise.all([
+      const [entriesData, summaryData, wdStatus, assigneesList] = await Promise.all([
         fetchTimeEntries({
           companyId: activeCompanyId,
-          userId: isAdmin ? undefined : user.id,
+          userId: isSupervisor ? undefined : user.id,
           startDate: fetchStart,
           endDate: fetchEnd,
           includeActive: true,
         }),
         isAdmin ? fetchTeamDashboardSummary(activeCompanyId) : Promise.resolve(null),
+        activeCompanyId ? getMyWorkdayStatus(activeCompanyId).catch(() => null) : Promise.resolve(null),
+        activeCompanyId ? fetchTaskAssignees(activeCompanyId).catch(() => []) : Promise.resolve([]),
       ]);
 
-      setEntries(entriesData);
+      let hydratedEntries = entriesData;
+      try {
+        hydratedEntries = await attachBreakSessionsToEntries(entriesData, activeCompanyId);
+      } catch {
+        // Fallback safely to entry.break_seconds if break_sessions cannot be loaded
+      }
+      setEntries(hydratedEntries);
       setTeamSummary(summaryData);
+      setWorkdayStatus(wdStatus);
+      const myTaskIds = new Set(
+        assigneesList.filter((a) => a.user_id === user.id).map((a) => a.task_id),
+      );
+      if (myTaskIds.size > 0 && activeCompanyId) {
+        const bundle = await fetchProjectsBundle(activeCompanyId).catch(() => null);
+        if (bundle) {
+          setMyTasksCount(
+            bundle.tasks.filter(
+              (t) => t.status !== 'done' && t.status !== 'archived' && myTaskIds.has(t.id),
+            ).length,
+          );
+        } else {
+          setMyTasksCount(myTaskIds.size);
+        }
+      } else {
+        setMyTasksCount(0);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard data.');
     } finally {
       setLoading(false);
     }
-  }, [activeCompanyId, isAdmin, monthBounds.end, monthBounds.start, profile, user, weekBounds.end, weekBounds.start]);
+  }, [activeCompanyId, isAdmin, isSupervisor, monthBounds.end, monthBounds.start, profile, user, weekBounds.end, weekBounds.start]);
 
   useEffect(() => {
     void loadDashboard();
   }, [loadDashboard, activeTimer?.id, activeTimer?.status]);
-
-  const nowMs = getServerNowMs();
 
   // Employee's own hours (or personal metrics for the logged-in user)
   const myEntries = useMemo(
@@ -112,74 +161,67 @@ export function DashboardPage() {
     [activeTimer, elapsedSeconds, nowMs],
   );
 
-  const myTodaySeconds = useMemo(
-    () =>
-      myEntries
-        .filter((e) => e.work_date === todayIST)
-        .reduce((acc, e) => acc + getEntrySeconds(e), 0),
-    [getEntrySeconds, myEntries, todayIST],
+  const myWeekDays = useMemo(
+    () => getISTDaysInRange(weekBounds.start, weekBounds.end),
+    [weekBounds.end, weekBounds.start],
+  );
+  const myMonthDays = useMemo(
+    () => getISTDaysInRange(monthBounds.start, monthBounds.end),
+    [monthBounds.end, monthBounds.start],
+  );
+  const allPersonalDays = useMemo(
+    () => Array.from(new Set([todayIST, ...myWeekDays, ...myMonthDays])),
+    [myMonthDays, myWeekDays, todayIST],
   );
 
-  const myTodayBreakSeconds = useMemo(
-    () =>
-      myEntries
-        .filter((e) => e.work_date === todayIST)
-        .reduce((acc, e) => {
-          const closedBreak = e.break_seconds ?? 0;
-          const activeBreakDelta =
-            activeTimer && e.id === activeTimer.id && isOnBreak ? breakElapsedSeconds : 0;
-          return acc + closedBreak + activeBreakDelta;
-        }, 0),
-    [activeTimer, breakElapsedSeconds, isOnBreak, myEntries, todayIST],
+  const myDailyTotals = useMemo(
+    () => aggregateEntriesByCalendarDay(myEntries, allPersonalDays, nowMs, companyTz),
+    [allPersonalDays, companyTz, myEntries, nowMs],
   );
+
+  const myTodaySeconds = myDailyTotals.get(todayIST)?.workSeconds ?? 0;
+  const myTodayBreakSeconds = myDailyTotals.get(todayIST)?.breakSeconds ?? 0;
 
   const myWeekSeconds = useMemo(
-    () =>
-      myEntries
-        .filter((e) => e.work_date >= weekBounds.start && e.work_date <= weekBounds.end)
-        .reduce((acc, e) => acc + getEntrySeconds(e), 0),
-    [getEntrySeconds, myEntries, weekBounds.end, weekBounds.start],
+    () => myWeekDays.reduce((acc, day) => acc + (myDailyTotals.get(day)?.workSeconds ?? 0), 0),
+    [myDailyTotals, myWeekDays],
   );
 
   const myMonthSeconds = useMemo(
-    () =>
-      myEntries
-        .filter((e) => e.work_date >= monthBounds.start && e.work_date <= monthBounds.end)
-        .reduce((acc, e) => acc + getEntrySeconds(e), 0),
-    [getEntrySeconds, monthBounds.end, monthBounds.start, myEntries],
+    () => myMonthDays.reduce((acc, day) => acc + (myDailyTotals.get(day)?.workSeconds ?? 0), 0),
+    [myDailyTotals, myMonthDays],
   );
 
   const chartSourceEntries = isAdmin ? entries : myEntries;
 
   const weeklyChartData = useMemo(() => {
-    const days = getISTDaysInRange(weekBounds.start, weekBounds.end);
-    return days.map((day) => {
-      const totalSec = chartSourceEntries
-        .filter((e) => e.work_date === day)
-        .reduce((acc, e) => acc + getEntrySeconds(e), 0);
+    const dailyMap = aggregateEntriesByCalendarDay(chartSourceEntries, myWeekDays, nowMs, companyTz);
+    return myWeekDays.map((day) => {
+      const totalSec = dailyMap.get(day)?.workSeconds ?? 0;
       return {
         date: day,
         label: formatISTDate(day, { weekday: 'short' }),
         hours: Number((totalSec / 3600).toFixed(2)),
       };
     });
-  }, [chartSourceEntries, getEntrySeconds, weekBounds.end, weekBounds.start]);
+  }, [chartSourceEntries, companyTz, myWeekDays, nowMs]);
 
   const monthlyChartData = useMemo(() => {
-    const days = getISTDaysInRange(monthBounds.start, monthBounds.end);
-    return days.map((day) => {
-      const totalSec = chartSourceEntries
-        .filter((e) => e.work_date === day)
-        .reduce((acc, e) => acc + getEntrySeconds(e), 0);
+    const dailyMap = aggregateEntriesByCalendarDay(chartSourceEntries, myMonthDays, nowMs, companyTz);
+    return myMonthDays.map((day) => {
+      const totalSec = dailyMap.get(day)?.workSeconds ?? 0;
       return {
         date: day,
         label: day.slice(8, 10),
         hours: Number((totalSec / 3600).toFixed(2)),
       };
     });
-  }, [chartSourceEntries, getEntrySeconds, monthBounds.end, monthBounds.start]);
+  }, [chartSourceEntries, companyTz, myMonthDays, nowMs]);
 
-  const recentEntries = useMemo(() => entries.slice(0, 8), [entries]);
+  const recentEntries = useMemo(
+    () => entries.filter((e) => e.work_date >= (weekBounds.start < monthBounds.start ? weekBounds.start : monthBounds.start)).slice(0, 8),
+    [entries, monthBounds.start, weekBounds.start],
+  );
 
   const liveTeamMonthSeconds = useMemo(() => {
     const base = teamSummary?.team_month_seconds ?? 0;
@@ -197,7 +239,26 @@ export function DashboardPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {workdayStatus?.workday_workflow_enabled && (
+            <Badge
+              variant={
+                workdayStatus.workday?.status === 'active'
+                  ? 'success'
+                  : workdayStatus.workday?.status === 'missed_eod'
+                    ? 'destructive'
+                    : 'secondary'
+              }
+              className="capitalize"
+            >
+              Workday: {(workdayStatus.workday?.status ?? 'not_started').replace('_', ' ')}
+            </Badge>
+          )}
+          {myTasksCount > 0 && (
+            <Badge variant="outline">
+              {myTasksCount} active task{myTasksCount === 1 ? '' : 's'}
+            </Badge>
+          )}
           {activeTimer ? (
             <Button asChild variant="outline" size="sm">
               <Link to="/tracker">
@@ -482,7 +543,7 @@ export function DashboardPage() {
                         />
                         <div className="min-w-0">
                           <p className="text-sm font-medium truncate">
-                            {entry.project?.name || 'Project'}
+                            {entry.project?.name || getEntryProjectLabel(entry)}
                           </p>
                           {entry.task && (
                             <p className="text-xs text-muted-foreground truncate">

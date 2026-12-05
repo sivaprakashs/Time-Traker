@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   CalendarPlus,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -17,16 +19,23 @@ import { useToast } from '@/components/ui/toast';
 import { TimeEntryFormDialog } from '@/components/time/TimeEntryFormDialog';
 import {
   BREAK_CATEGORY_OPTIONS,
+  MIN_WORK_SUMMARY_LENGTH,
   STOP_BLOCKED_BY_BREAK_MESSAGE,
   formatBreakCategoryLabel,
   getEntryProjectLabel,
   summarizeEntriesBreaks,
+  validateWorkSummary,
 } from '@/lib/breaks';
 import {
   attachBreakSessionsToEntries,
   deleteTimeEntry,
+  endWorkday,
   fetchProjectsBundle,
+  fetchTaskAssignees,
   fetchTimeEntries,
+  getMyWorkdayStatus,
+  startWorkday,
+  submitLateWorkdaySummary,
 } from '@/services/api';
 import {
   computeEffectiveSeconds,
@@ -38,7 +47,16 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import {
   Select,
   SelectContent,
@@ -46,12 +64,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import type { BreakCategory, Project, Task, TimeEntryWithRelations } from '@/types/database';
+import type {
+  BreakCategory,
+  Project,
+  Task,
+  TaskAssignee,
+  TimeEntryWithRelations,
+  WorkdayStatusResponse,
+} from '@/types/database';
 
 const NONE_TASK_VALUE = '__none__';
+const ADHOC_PROJECT_VALUE = '__adhoc__';
 
 export function TimeTrackerPage() {
-  const { user, activeCompanyId, getServerNowMs } = useAuth();
+  const { user, activeCompanyId, activeRole, getServerNowMs } = useAuth();
+  const isCompanyAdmin = activeRole === 'owner' || activeRole === 'admin';
   const {
     activeTimer,
     activeBreak,
@@ -70,11 +97,21 @@ export function TimeTrackerPage() {
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [taskAssignees, setTaskAssignees] = useState<TaskAssignee[]>([]);
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
+  const [workdayStatus, setWorkdayStatus] = useState<WorkdayStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [workdayMutating, setWorkdayMutating] = useState(false);
+
+  // Workday EOD dialogs
+  const [endWorkdayOpen, setEndWorkdayOpen] = useState(false);
+  const [eodSummary, setEodSummary] = useState('');
+  const [lateRecoveryOpen, setLateRecoveryOpen] = useState(false);
+  const [lateSummary, setLateSummary] = useState('');
+  const [lateReason, setLateReason] = useState('');
 
   // Live timer bar form state
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(ADHOC_PROJECT_VALUE);
   const [selectedTaskId, setSelectedTaskId] = useState<string>(NONE_TASK_VALUE);
   const [description, setDescription] = useState<string>('');
   const [breakCategory, setBreakCategory] = useState<BreakCategory>('tea_coffee');
@@ -89,18 +126,22 @@ export function TimeTrackerPage() {
     if (!user) return;
     setLoading(true);
     try {
-      const [bundle, myEntries] = await Promise.all([
+      const [bundle, assigneesRes, myEntries, wdStatus] = await Promise.all([
         fetchProjectsBundle(activeCompanyId),
+        fetchTaskAssignees(activeCompanyId).catch(() => [] as TaskAssignee[]),
         fetchTimeEntries({
           companyId: activeCompanyId,
           userId: user.id,
           includeActive: false,
           limit: 100,
         }),
+        getMyWorkdayStatus(activeCompanyId).catch(() => null),
       ]);
       const activeProjects = bundle.projects.filter((p) => p.status === 'active');
       setProjects(activeProjects);
       setTasks(bundle.tasks);
+      setTaskAssignees(assigneesRes);
+      setWorkdayStatus(wdStatus);
 
       let hydratedEntries = myEntries;
       try {
@@ -110,9 +151,12 @@ export function TimeTrackerPage() {
       }
       setEntries(hydratedEntries);
 
-      if (activeProjects.length > 0) {
-        setSelectedProjectId((prev) => prev || activeProjects[0].id);
-      }
+      setSelectedProjectId((prev) => {
+        if (prev && (prev === ADHOC_PROJECT_VALUE || activeProjects.some((p) => p.id === prev))) {
+          return prev;
+        }
+        return activeProjects.length > 0 ? activeProjects[0].id : ADHOC_PROJECT_VALUE;
+      });
     } catch (err) {
       toast({
         title: 'Failed to load tracker data',
@@ -131,33 +175,165 @@ export function TimeTrackerPage() {
   // Sync live timer fields when activeTimer loads/changes (e.g., after page refresh)
   useEffect(() => {
     if (activeTimer) {
-      setSelectedProjectId(activeTimer.project_id ?? '');
+      setSelectedProjectId(activeTimer.project_id ?? ADHOC_PROJECT_VALUE);
       setSelectedTaskId(activeTimer.task_id ?? NONE_TASK_VALUE);
       setDescription(activeTimer.description ?? '');
     }
   }, [activeTimer]);
 
-  const availableTasksForActive = useMemo(
-    () => tasks.filter((t) => t.project_id === selectedProjectId),
-    [selectedProjectId, tasks],
+  const myAssignedTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!user) return ids;
+    for (const row of taskAssignees) {
+      if (row.user_id === user.id) ids.add(row.task_id);
+    }
+    return ids;
+  }, [taskAssignees, user]);
+
+  const isAdhocTimer = selectedProjectId === ADHOC_PROJECT_VALUE;
+
+  const availableTasksForActive = useMemo(() => {
+    if (isAdhocTimer || !selectedProjectId) return [];
+    return tasks.filter(
+      (t) =>
+        t.project_id === selectedProjectId &&
+        t.status !== 'archived' &&
+        (myAssignedTaskIds.has(t.id) || t.id === activeTimer?.task_id),
+    );
+  }, [activeTimer?.task_id, isAdhocTimer, myAssignedTaskIds, selectedProjectId, tasks]);
+
+  const stopSummaryCheck = useMemo(
+    () => validateWorkSummary(description, 'Work session summary', MIN_WORK_SUMMARY_LENGTH),
+    [description],
+  );
+  const eodSummaryCheck = useMemo(
+    () => validateWorkSummary(eodSummary, 'Daily EOD summary', MIN_WORK_SUMMARY_LENGTH),
+    [eodSummary],
+  );
+  const lateSummaryCheck = useMemo(
+    () => validateWorkSummary(lateSummary, 'Late EOD summary', MIN_WORK_SUMMARY_LENGTH),
+    [lateSummary],
   );
 
+  const derivedWorkdayStatus = workdayStatus?.workday?.status ?? 'not_started';
+  const workdayBlockedForTracking = Boolean(
+    workdayStatus?.workday_workflow_enabled && derivedWorkdayStatus !== 'active',
+  );
+
+  const handleStartWorkday = async () => {
+    setWorkdayMutating(true);
+    try {
+      await startWorkday(activeCompanyId);
+      toast({ title: 'Workday started', variant: 'success' });
+      await loadData();
+    } catch (err) {
+      toast({
+        title: 'Could not start workday',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setWorkdayMutating(false);
+    }
+  };
+
+  const handleEndWorkdaySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!eodSummaryCheck.valid) {
+      toast({
+        title: 'Daily summary too short',
+        description: eodSummaryCheck.error || 'Minimum 15 characters required.',
+        variant: 'error',
+      });
+      return;
+    }
+    setWorkdayMutating(true);
+    try {
+      await endWorkday({
+        company_id: activeCompanyId,
+        daily_summary: eodSummaryCheck.trimmed,
+      });
+      setEndWorkdayOpen(false);
+      setEodSummary('');
+      toast({ title: 'Workday submitted cleanly', variant: 'success' });
+      await loadData();
+    } catch (err) {
+      toast({
+        title: 'Could not end workday',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setWorkdayMutating(false);
+    }
+  };
+
+  const handleLateRecoverySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!workdayStatus?.workday?.id) return;
+    if (!lateSummaryCheck.valid) {
+      toast({
+        title: 'Late summary too short',
+        description: lateSummaryCheck.error || 'Minimum 15 characters required.',
+        variant: 'error',
+      });
+      return;
+    }
+    setWorkdayMutating(true);
+    try {
+      await submitLateWorkdaySummary({
+        workday_id: workdayStatus.workday.id,
+        daily_summary: lateSummaryCheck.trimmed,
+        late_reason: lateReason.trim(),
+      });
+      setLateRecoveryOpen(false);
+      setLateSummary('');
+      setLateReason('');
+      toast({ title: 'Late EOD summary submitted', variant: 'success' });
+      await loadData();
+    } catch (err) {
+      toast({
+        title: 'Late submission failed',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setWorkdayMutating(false);
+    }
+  };
+
   const handleStart = async () => {
+    if (workdayBlockedForTracking) {
+      toast({
+        title: 'Start workday first',
+        description: 'Click Start Workday before starting a work session.',
+        variant: 'error',
+      });
+      return;
+    }
     if (!selectedProjectId) {
       toast({
-        title: 'Select a project first',
-        description: 'Choose an assigned project before starting the timer.',
+        title: 'Select a project or ad-hoc mode',
+        variant: 'error',
+      });
+      return;
+    }
+    if (isAdhocTimer && description.trim().length === 0) {
+      toast({
+        title: 'Description required',
+        description: 'Verbal / ad-hoc sessions require a brief description of what you are working on.',
         variant: 'error',
       });
       return;
     }
     try {
       await startTimer({
-        projectId: selectedProjectId,
-        taskId: selectedTaskId === NONE_TASK_VALUE ? null : selectedTaskId,
-        description,
+        projectId: isAdhocTimer ? null : selectedProjectId,
+        taskId: isAdhocTimer || selectedTaskId === NONE_TASK_VALUE ? null : selectedTaskId,
+        description: description.trim(),
       });
       toast({ title: 'Timer started', variant: 'success' });
+      await loadData();
     } catch (err) {
       toast({
         title: 'Could not start timer',
@@ -209,11 +385,20 @@ export function TimeTrackerPage() {
       });
       return;
     }
+    if (!stopSummaryCheck.valid) {
+      toast({
+        title: 'Summary too short',
+        description:
+          stopSummaryCheck.error || `Work summary must be at least ${MIN_WORK_SUMMARY_LENGTH} characters.`,
+        variant: 'error',
+      });
+      return;
+    }
     try {
       await stopTimer({
-        description,
-        projectId: selectedProjectId || activeTimer.project_id || undefined,
-        taskId: selectedTaskId === NONE_TASK_VALUE ? null : selectedTaskId,
+        description: stopSummaryCheck.trimmed,
+        projectId: isAdhocTimer ? null : selectedProjectId || activeTimer.project_id,
+        taskId: isAdhocTimer || selectedTaskId === NONE_TASK_VALUE ? null : selectedTaskId,
       });
       setDescription('');
       setSelectedTaskId(NONE_TASK_VALUE);
@@ -230,7 +415,7 @@ export function TimeTrackerPage() {
 
   const handleActiveFieldCommit = async (patch: {
     description?: string;
-    project_id?: string;
+    project_id?: string | null;
     task_id?: string | null;
   }) => {
     if (!activeTimer) return;
@@ -307,12 +492,99 @@ export function TimeTrackerPage() {
             setEditingEntry(null);
             setEntryDialogOpen(true);
           }}
-          disabled={projects.length === 0}
+          disabled={workdayBlockedForTracking}
         >
           <CalendarPlus className="h-4 w-4" />
           Add Manual Entry
         </Button>
       </div>
+
+      {/* Workday Accountability Control Bar (when company workflow is enabled) */}
+      {workdayStatus?.workday_workflow_enabled && (
+        <Card className="border-border bg-muted/20">
+          <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">
+                  Workday · {formatISTDate(workdayStatus.work_date)}
+                </span>
+                <Badge
+                  variant={
+                    derivedWorkdayStatus === 'active'
+                      ? 'success'
+                      : derivedWorkdayStatus === 'submitted'
+                        ? 'default'
+                        : derivedWorkdayStatus === 'missed_eod'
+                          ? 'destructive'
+                          : 'secondary'
+                  }
+                  className="capitalize"
+                >
+                  {workdayStatus.workday?.late_submitted_at
+                    ? 'late submitted'
+                    : derivedWorkdayStatus.replace('_', ' ')}
+                </Badge>
+                {workdayStatus.workday && (
+                  <span className="text-xs text-muted-foreground tabular-nums">
+                    Completed: {formatDurationHuman(workdayStatus.workday.total_work_seconds)}
+                    {workdayStatus.workday.total_break_seconds > 0 &&
+                      ` · Breaks: ${formatDurationHuman(workdayStatus.workday.total_break_seconds)}`}
+                  </span>
+                )}
+              </div>
+              {workdayStatus.workday?.eod_summary && (
+                <p className="text-xs text-muted-foreground">
+                  EOD Summary: {workdayStatus.workday.eod_summary}
+                </p>
+              )}
+              {workdayStatus.workday?.missed_reason && (
+                <p className="flex items-center gap-1.5 text-xs text-destructive">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  Missed EOD: {workdayStatus.workday.missed_reason}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {derivedWorkdayStatus === 'not_started' && (
+                <Button
+                  size="sm"
+                  onClick={() => void handleStartWorkday()}
+                  disabled={workdayMutating}
+                >
+                  {workdayMutating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                  Start Workday
+                </Button>
+              )}
+              {derivedWorkdayStatus === 'active' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setEndWorkdayOpen(true)}
+                  disabled={workdayMutating || Boolean(activeTimer)}
+                  title={
+                    activeTimer
+                      ? 'Stop active timer and close breaks before ending workday'
+                      : 'Submit end-of-day summary'
+                  }
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  End Workday
+                </Button>
+              )}
+              {derivedWorkdayStatus === 'missed_eod' && workdayStatus.workday && (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => setLateRecoveryOpen(true)}
+                  disabled={workdayMutating}
+                >
+                  Submit Late EOD Summary
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Live Timer Control Bar */}
       <Card className="border-primary/20">
@@ -342,16 +614,24 @@ export function TimeTrackerPage() {
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          {projects.length === 0 && !loading ? (
-            <div className="rounded-md border border-border bg-muted/40 p-4 text-sm text-muted-foreground">
-              You are not assigned to any active projects yet. Ask an administrator to assign you to a project.
+          {workdayBlockedForTracking && !activeTimer && (
+            <div className="rounded-md border border-amber-300 bg-amber-50/70 p-3 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-300">
+              {derivedWorkdayStatus === 'submitted'
+                ? 'Your workday has already been submitted for today.'
+                : derivedWorkdayStatus === 'missed_eod'
+                  ? 'Your workday was marked Missed EOD. Submit your late EOD summary above.'
+                  : 'Start your workday above before launching a work session or adding manual time.'}
             </div>
-          ) : (
-            <>
+          )}
+          <>
               <div className="grid gap-3 lg:grid-cols-12 lg:items-center">
-                <div className="lg:col-span-4">
+                <div className="lg:col-span-4 space-y-1">
                   <Input
-                    placeholder="What are you working on?"
+                    placeholder={
+                      isAdhocTimer
+                        ? 'Describe verbal / ad-hoc task (15+ chars on stop)...'
+                        : 'What are you working on? (15+ chars required to stop)'
+                    }
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     onBlur={() => {
@@ -360,6 +640,15 @@ export function TimeTrackerPage() {
                       }
                     }}
                   />
+                  {activeTimer && (
+                    <p
+                      className={`text-[11px] tabular-nums ${
+                        stopSummaryCheck.valid ? 'text-emerald-600' : 'text-muted-foreground'
+                      }`}
+                    >
+                      Stop summary: {stopSummaryCheck.length}/{MIN_WORK_SUMMARY_LENGTH} chars min
+                    </p>
+                  )}
                 </div>
 
                 <div className="lg:col-span-3">
@@ -369,7 +658,10 @@ export function TimeTrackerPage() {
                       setSelectedProjectId(val);
                       setSelectedTaskId(NONE_TASK_VALUE);
                       if (activeTimer) {
-                        void handleActiveFieldCommit({ project_id: val, task_id: null });
+                        void handleActiveFieldCommit({
+                          project_id: val === ADHOC_PROJECT_VALUE ? null : val,
+                          task_id: null,
+                        });
                       }
                     }}
                   >
@@ -382,13 +674,17 @@ export function TimeTrackerPage() {
                           {p.name}
                         </SelectItem>
                       ))}
+                      <SelectItem value={ADHOC_PROJECT_VALUE}>
+                        No Project (Verbal / Ad-Hoc)
+                      </SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="lg:col-span-2">
                   <Select
-                    value={selectedTaskId}
+                    disabled={isAdhocTimer}
+                    value={isAdhocTimer ? NONE_TASK_VALUE : selectedTaskId}
                     onValueChange={(val) => {
                       setSelectedTaskId(val);
                       if (activeTimer) {
@@ -399,10 +695,12 @@ export function TimeTrackerPage() {
                     }}
                   >
                     <SelectTrigger>
-                      <SelectValue placeholder="Task (optional)" />
+                      <SelectValue placeholder={isAdhocTimer ? 'No task (ad-hoc)' : 'Task (optional)'} />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value={NONE_TASK_VALUE}>No specific task</SelectItem>
+                      <SelectItem value={NONE_TASK_VALUE}>
+                        {isAdhocTimer ? 'N/A (Ad-Hoc)' : 'Project General (No Task)'}
+                      </SelectItem>
                       {availableTasksForActive.map((t) => (
                         <SelectItem key={t.id} value={t.id}>
                           {t.title}
@@ -418,7 +716,10 @@ export function TimeTrackerPage() {
                   </span>
 
                   {!activeTimer ? (
-                    <Button onClick={handleStart} disabled={mutating || !selectedProjectId}>
+                    <Button
+                      onClick={handleStart}
+                      disabled={mutating || workdayBlockedForTracking || !selectedProjectId}
+                    >
                       <Play className="h-4 w-4" />
                       Start
                     </Button>
@@ -549,7 +850,6 @@ export function TimeTrackerPage() {
                 </div>
               )}
             </>
-          )}
         </CardContent>
       </Card>
 
@@ -770,8 +1070,96 @@ export function TimeTrackerPage() {
         tasks={tasks}
         targetUserId={user?.id || ''}
         editingEntry={editingEntry}
+        canEditCompletedTimestamps={isCompanyAdmin}
         onSaved={loadData}
       />
+
+      {/* End Workday Modal */}
+      <Dialog open={endWorkdayOpen} onOpenChange={setEndWorkdayOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>End Workday &amp; Submit Daily Summary</DialogTitle>
+            <DialogDescription>
+              Summarize what you accomplished today ({workdayStatus ? formatISTDate(workdayStatus.work_date) : 'today'}). Minimum {MIN_WORK_SUMMARY_LENGTH} characters required.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleEndWorkdaySubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="eodSummaryInput">Daily Summary</Label>
+                <span className={`text-xs tabular-nums ${eodSummaryCheck.valid ? 'text-emerald-600' : 'text-muted-foreground'}`}>
+                  {eodSummaryCheck.length}/{MIN_WORK_SUMMARY_LENGTH}
+                </span>
+              </div>
+              <textarea
+                id="eodSummaryInput"
+                rows={4}
+                className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                placeholder="Completed assigned sprint deliverables and updated task statuses..."
+                value={eodSummary}
+                onChange={(e) => setEodSummary(e.target.value)}
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setEndWorkdayOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={workdayMutating || !eodSummaryCheck.valid}>
+                {workdayMutating && <Loader2 className="h-4 w-4 animate-spin" />}
+                Submit &amp; End Workday
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Late Workday Recovery Modal */}
+      <Dialog open={lateRecoveryOpen} onOpenChange={setLateRecoveryOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Submit Late EOD Summary</DialogTitle>
+            <DialogDescription>
+              Provide your daily accomplishment summary ({MIN_WORK_SUMMARY_LENGTH}+ characters) and optional explanation for the missed EOD deadline.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleLateRecoverySubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <Label htmlFor="lateSummaryInput">Daily Summary</Label>
+                <span className={`text-xs tabular-nums ${lateSummaryCheck.valid ? 'text-emerald-600' : 'text-muted-foreground'}`}>
+                  {lateSummaryCheck.length}/{MIN_WORK_SUMMARY_LENGTH}
+                </span>
+              </div>
+              <textarea
+                id="lateSummaryInput"
+                rows={3}
+                className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                placeholder="Completed assigned tasks and documented deliverables..."
+                value={lateSummary}
+                onChange={(e) => setLateSummary(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="lateReasonInput">Reason for Missed EOD (optional)</Label>
+              <Input
+                id="lateReasonInput"
+                placeholder="e.g., Lost connectivity before end of shift"
+                value={lateReason}
+                onChange={(e) => setLateReason(e.target.value)}
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setLateRecoveryOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={workdayMutating || !lateSummaryCheck.valid}>
+                {workdayMutating && <Loader2 className="h-4 w-4 animate-spin" />}
+                Submit Late Summary
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

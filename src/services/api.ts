@@ -1,24 +1,33 @@
 import { formatWorkspaceCreationError, validateCreatedCompanyResponse } from '@/lib/onboarding';
 import { requireSupabase } from '@/lib/supabase';
-import { istDateTimeToUtcIso } from '@/lib/timezone';
+import { computeEffectiveSeconds, istDateTimeToUtcIso } from '@/lib/timezone';
 import type {
   AccountStatus,
   BreakCategory,
   BreakSession,
   Company,
   CompanyMembership,
+  CompanyTimeOverview,
+  CompanyWorkdaysResponse,
+  EmployeeWorkday,
   Invitation,
   InvitationLookup,
   Profile,
   Project,
   ProjectMember,
+  ProjectMemberDirectoryResponse,
   ProjectStatus,
   Task,
+  TaskAssignee,
+  TaskPriority,
+  TaskProgressRpcResult,
+  TaskProgressSummaryRow,
   TaskStatus,
   TeamDashboardSummary,
   TimeEntryLockStatus,
   TimeEntryWithRelations,
   UserRole,
+  WorkdayStatusResponse,
   WorkspaceRole,
 } from '@/types/database';
 
@@ -117,15 +126,7 @@ export async function createProject(payload: {
 
   const uniqueMemberIds = Array.from(new Set(memberIds ?? []));
   if (uniqueMemberIds.length > 0) {
-    const { error: memberError } = await client.from('project_members').insert(
-      uniqueMemberIds.map((uid) => ({
-        company_id: cid,
-        project_id: project.id,
-        user_id: uid,
-        assigned_by: projectData.created_by,
-      })),
-    );
-    if (memberError) throw new Error(memberError.message);
+    await setProjectMembers(project.id, uniqueMemberIds);
   }
 
   return project;
@@ -163,40 +164,63 @@ export async function deleteProject(projectId: string): Promise<void> {
 export async function setProjectMembers(
   projectId: string,
   userIds: string[],
-  assignedBy: string,
-  companyId?: string | null,
-): Promise<void> {
+  _assignedBy?: string,
+  _companyId?: string | null,
+): Promise<{ changed: boolean; added_count: number; removed_count: number; scoped_member_ids: string[] }> {
   const client = requireSupabase();
-  let cid = resolveCompanyId(companyId);
-  if (!cid) {
-    const { data: proj, error: projErr } = await client
-      .from('projects')
-      .select('company_id')
-      .eq('id', projectId)
-      .single();
-    if (projErr) throw new Error(projErr.message);
-    cid = (proj as { company_id: string }).company_id;
-  }
+  const { data, error } = await client.rpc('set_project_members', {
+    p_project_id: projectId,
+    p_user_ids: Array.from(new Set(userIds)),
+  });
+  if (error) throw new Error(error.message);
+  return data as {
+    changed: boolean;
+    added_count: number;
+    removed_count: number;
+    scoped_member_ids: string[];
+  };
+}
 
-  const { error: deleteErr } = await client
-    .from('project_members')
-    .delete()
-    .eq('company_id', cid)
-    .eq('project_id', projectId);
-  if (deleteErr) throw new Error(deleteErr.message);
+export async function manageProjectMembers(
+  projectId: string,
+  action: 'add' | 'remove',
+  userId: string,
+): Promise<{ project_id: string; user_id: string; action: string }> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('manage_project_members', {
+    p_project_id: projectId,
+    p_action: action,
+    p_user_id: userId,
+  });
+  if (error) throw new Error(error.message);
+  return data as { project_id: string; user_id: string; action: string };
+}
 
-  const uniqueIds = Array.from(new Set(userIds));
-  if (uniqueIds.length === 0) return;
-
-  const { error: insertErr } = await client.from('project_members').insert(
-    uniqueIds.map((userId) => ({
-      company_id: cid,
-      project_id: projectId,
-      user_id: userId,
-      assigned_by: assignedBy,
-    })),
-  );
-  if (insertErr) throw new Error(insertErr.message);
+export async function createProjectTask(payload: {
+  project_id: string;
+  title: string;
+  description?: string;
+  primary_assignee_id?: string | null;
+  collaborator_ids?: string[];
+  priority?: TaskPriority;
+  estimated_minutes?: number | null;
+  due_date?: string | null;
+  status?: TaskStatus;
+}): Promise<Task> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('create_project_task', {
+    p_project_id: payload.project_id,
+    p_title: payload.title.trim(),
+    p_description: payload.description?.trim() ?? '',
+    p_primary_assignee_id: payload.primary_assignee_id ?? null,
+    p_secondary_assignee_ids: payload.collaborator_ids ?? [],
+    p_priority: payload.priority ?? 'medium',
+    p_estimated_minutes: payload.estimated_minutes ?? null,
+    p_due_date: payload.due_date ?? null,
+    p_status: payload.status ?? 'todo',
+  });
+  if (error) throw new Error(error.message);
+  return data as Task;
 }
 
 export async function createTask(payload: {
@@ -205,56 +229,87 @@ export async function createTask(payload: {
   title: string;
   description?: string;
   status?: TaskStatus;
+  primary_assignee_id?: string | null;
+  collaborator_ids?: string[];
+  priority?: TaskPriority;
+  estimated_minutes?: number | null;
+  due_date?: string | null;
   created_by: string;
 }): Promise<Task> {
+  return createProjectTask({
+    project_id: payload.project_id,
+    title: payload.title,
+    description: payload.description,
+    primary_assignee_id: payload.primary_assignee_id ?? null,
+    collaborator_ids: payload.collaborator_ids ?? [],
+    priority: payload.priority ?? 'medium',
+    estimated_minutes: payload.estimated_minutes ?? null,
+    due_date: payload.due_date ?? null,
+    status: payload.status ?? 'todo',
+  });
+}
+
+export async function assignTaskMembers(payload: {
+  task_id: string;
+  primary_assignee_id: string;
+  collaborator_ids?: string[];
+  note?: string;
+}): Promise<{ task_id: string; primary_assignee_id: string; collaborator_ids: string[] }> {
   const client = requireSupabase();
-  let cid = resolveCompanyId(payload.company_id);
-  if (!cid) {
-    const { data: proj, error: projErr } = await client
-      .from('projects')
-      .select('company_id')
-      .eq('id', payload.project_id)
-      .single();
-    if (projErr) throw new Error(projErr.message);
-    cid = (proj as { company_id: string }).company_id;
-  }
+  const { data, error } = await client.rpc('assign_task_members', {
+    p_task_id: payload.task_id,
+    p_primary_assignee_id: payload.primary_assignee_id,
+    p_secondary_assignee_ids: payload.collaborator_ids ?? [],
+    p_note: payload.note ?? '',
+  });
+  if (error) throw new Error(error.message);
+  return data as { task_id: string; primary_assignee_id: string; collaborator_ids: string[] };
+}
 
-  const { data, error } = await client
-    .from('tasks')
-    .insert({
-      company_id: cid,
-      project_id: payload.project_id,
-      title: payload.title.trim(),
-      description: payload.description?.trim() ?? '',
-      status: payload.status ?? 'todo',
-      created_by: payload.created_by,
-    })
-    .select()
-    .single();
+export async function updateTaskStatus(
+  taskId: string,
+  status: Exclude<TaskStatus, 'archived'>,
+  blockedReason?: string | null,
+): Promise<Task> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('update_task_status', {
+    p_task_id: taskId,
+    p_status: status,
+    p_blocked_reason: blockedReason ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return data as Task;
+}
 
+export async function archiveTask(taskId: string): Promise<Task> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('archive_task', {
+    p_task_id: taskId,
+  });
   if (error) throw new Error(error.message);
   return data as Task;
 }
 
 export async function updateTask(
   taskId: string,
-  patch: Partial<{ title: string; description: string; status: TaskStatus }>,
+  patch: Partial<{ status: TaskStatus; blocked_reason: string | null }>,
 ): Promise<Task> {
-  const client = requireSupabase();
-  const { data, error } = await client
-    .from('tasks')
-    .update(patch)
-    .eq('id', taskId)
-    .select()
-    .single();
-
-  if (error) throw new Error(error.message);
-  return data as Task;
+  if (patch.status === 'archived') {
+    return archiveTask(taskId);
+  }
+  if (patch.status && Object.keys(patch).every((k) => k === 'status' || k === 'blocked_reason')) {
+    return updateTaskStatus(taskId, patch.status, patch.blocked_reason ?? null);
+  }
+  throw new Error(
+    'Direct table updates to task metadata are disabled by Migration 005 RLS; use updateTaskStatus or archiveTask.',
+  );
 }
 
 export async function deleteTask(taskId: string): Promise<void> {
   const client = requireSupabase();
-  const { error } = await client.from('tasks').delete().eq('id', taskId);
+  const { error } = await client.rpc('delete_task', {
+    p_task_id: taskId,
+  });
   if (error) throw new Error(error.message);
 }
 
@@ -420,7 +475,7 @@ export async function endBreakSession(payload: {
 export async function createManualTimeEntry(payload: {
   company_id?: string | null;
   user_id: string;
-  project_id: string;
+  project_id: string | null;
   task_id?: string | null;
   description: string;
   work_date: string;
@@ -440,10 +495,10 @@ export async function createManualTimeEntry(payload: {
   }
 
   const { data, error } = await client.rpc('create_manual_time_entry', {
-    p_project_id: payload.project_id,
+    p_project_id: payload.project_id ?? null,
     p_started_at: startedIso,
     p_ended_at: endedIso,
-    p_task_id: payload.task_id || null,
+    p_task_id: payload.project_id ? payload.task_id || null : null,
     p_description: payload.description.trim(),
     p_target_user_id: payload.user_id,
     p_company_id: resolveCompanyId(payload.company_id),
@@ -456,7 +511,7 @@ export async function createManualTimeEntry(payload: {
 export async function updateTimeEntry(
   entryId: string,
   payload: {
-    project_id: string;
+    project_id: string | null;
     task_id?: string | null;
     description: string;
     work_date?: string;
@@ -480,14 +535,16 @@ export async function updateTimeEntry(
     }
   }
 
+  const isAdhoc = payload.project_id === null;
   const { data, error } = await client.rpc('update_time_entry', {
     p_entry_id: entryId,
     p_project_id: payload.project_id,
-    p_task_id: payload.task_id || null,
-    p_set_task_null: !payload.task_id,
+    p_task_id: isAdhoc ? null : payload.task_id || null,
+    p_set_task_null: isAdhoc || !payload.task_id,
     p_description: payload.description.trim(),
     p_started_at: startedIso,
     p_ended_at: endedIso,
+    p_set_project_null: isAdhoc,
   });
 
   if (error) throw new Error(error.message);
@@ -814,4 +871,230 @@ export async function lookupInvitationByToken(token: string): Promise<Invitation
   });
   if (error) throw new Error(error.message);
   return (data as InvitationLookup | null) ?? null;
+}
+
+// ============================================================================
+// Migration 005: Workday Workflow, Accountability & Project Assignment RPCs
+// ============================================================================
+
+export async function fetchTaskAssignees(companyId?: string | null): Promise<TaskAssignee[]> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  let query = client.from('task_assignees').select('*');
+  if (cid) {
+    query = query.eq('company_id', cid);
+  }
+  const { data, error } = await query;
+  if (error) throw new Error(error.message);
+  return (data ?? []) as TaskAssignee[];
+}
+
+export async function configureCompanyWorkdayWorkflow(
+  companyId: string | null | undefined,
+  enabled: boolean,
+): Promise<{ company_id: string; workday_workflow_enabled: boolean }> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  if (!cid) throw new Error('No active company workspace selected.');
+  const { data, error } = await client.rpc('configure_company_workday_workflow', {
+    p_company_id: cid,
+    p_enabled: enabled,
+  });
+  if (error) throw new Error(error.message);
+  return data as { company_id: string; workday_workflow_enabled: boolean };
+}
+
+export async function getMyWorkdayStatus(
+  companyId?: string | null,
+  workDate?: string | null,
+): Promise<WorkdayStatusResponse> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('get_my_workday_status', {
+    p_company_id: resolveCompanyId(companyId),
+    p_work_date: workDate ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return data as WorkdayStatusResponse;
+}
+
+export async function startWorkday(companyId?: string | null): Promise<EmployeeWorkday> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('start_workday', {
+    p_company_id: resolveCompanyId(companyId),
+  });
+  if (error) throw new Error(error.message);
+  return data as EmployeeWorkday;
+}
+
+export async function endWorkday(payload: {
+  company_id?: string | null;
+  daily_summary: string;
+  work_date?: string | null;
+}): Promise<EmployeeWorkday> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('end_workday', {
+    p_company_id: resolveCompanyId(payload.company_id),
+    p_eod_summary: payload.daily_summary.trim(),
+    p_work_date: payload.work_date ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return data as EmployeeWorkday;
+}
+
+export async function markWorkdayMissedEod(payload: {
+  company_id?: string | null;
+  target_user_id: string;
+  work_date: string;
+  reason?: string;
+}): Promise<EmployeeWorkday> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(payload.company_id);
+  if (!cid) throw new Error('No active company workspace selected.');
+  const { data, error } = await client.rpc('mark_workday_missed_eod', {
+    p_company_id: cid,
+    p_target_user_id: payload.target_user_id,
+    p_work_date: payload.work_date,
+    p_reason: payload.reason?.trim() ?? '',
+  });
+  if (error) throw new Error(error.message);
+  return data as EmployeeWorkday;
+}
+
+export async function submitLateWorkdaySummary(payload: {
+  workday_id: string;
+  daily_summary: string;
+  late_reason?: string;
+}): Promise<EmployeeWorkday> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('submit_late_workday_summary', {
+    p_workday_id: payload.workday_id,
+    p_eod_summary: payload.daily_summary.trim(),
+    p_late_note: payload.late_reason?.trim() ?? '',
+  });
+  if (error) throw new Error(error.message);
+  return data as EmployeeWorkday;
+}
+
+export async function getCompanyWorkdays(payload: {
+  company_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+}): Promise<CompanyWorkdaysResponse> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(payload.company_id);
+  if (!cid) throw new Error('No active company workspace selected.');
+  const { data, error } = await client.rpc('get_company_workdays', {
+    p_company_id: cid,
+    p_start_date: payload.start_date ?? null,
+    p_end_date: payload.end_date ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return data as CompanyWorkdaysResponse;
+}
+
+export async function getProjectMemberDirectory(
+  projectId: string,
+): Promise<ProjectMemberDirectoryResponse> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('get_project_member_directory', {
+    p_project_id: projectId,
+  });
+  if (error) throw new Error(error.message);
+  return data as ProjectMemberDirectoryResponse;
+}
+
+export async function getTaskProgressSummary(taskId: string): Promise<TaskProgressRpcResult> {
+  const client = requireSupabase();
+  const { data, error } = await client.rpc('get_task_progress_summary', {
+    p_task_id: taskId,
+  });
+  if (error) throw new Error(error.message);
+  return data as TaskProgressRpcResult;
+}
+
+export function buildTaskProgressSummaries(params: {
+  projects: ReadonlyArray<Project>;
+  tasks: ReadonlyArray<Task>;
+  assignees: ReadonlyArray<TaskAssignee>;
+  entries: ReadonlyArray<TimeEntryWithRelations>;
+  profiles?: ReadonlyArray<Pick<Profile, 'id' | 'full_name' | 'email'>>;
+  serverNowMs?: number;
+}): TaskProgressSummaryRow[] {
+  const nowMs = params.serverNowMs ?? Date.now();
+  const projectMap = new Map<string, Project>(params.projects.map((p) => [p.id, p]));
+  const profileMap = new Map<string, string>();
+  for (const prof of params.profiles ?? []) {
+    profileMap.set(prof.id, prof.full_name || prof.email || prof.id);
+  }
+  for (const e of params.entries) {
+    if (e.profile?.id) {
+      profileMap.set(e.profile.id, e.profile.full_name || e.profile.email || e.profile.id);
+    }
+  }
+
+  const assigneesByTask = new Map<string, TaskAssignee[]>();
+  for (const a of params.assignees) {
+    const arr = assigneesByTask.get(a.task_id) ?? [];
+    arr.push(a);
+    assigneesByTask.set(a.task_id, arr);
+  }
+
+  const entryStatsByTask = new Map<
+    string,
+    { logged: number; brk: number; count: number; active: number }
+  >();
+  for (const e of params.entries) {
+    if (!e.task_id) continue;
+    const st = entryStatsByTask.get(e.task_id) ?? { logged: 0, brk: 0, count: 0, active: 0 };
+    st.logged += computeEffectiveSeconds(e, nowMs);
+    st.brk += e.break_seconds ?? 0;
+    st.count += 1;
+    if (e.status === 'running' || e.status === 'paused') st.active += 1;
+    entryStatsByTask.set(e.task_id, st);
+  }
+
+  return params.tasks.map((task) => {
+    const taskAssigns = assigneesByTask.get(task.id) ?? [];
+    const primary = taskAssigns.find((a) => a.assignee_role === 'primary');
+    const secondaries = taskAssigns.filter((a) => a.assignee_role !== 'primary');
+    const stats = entryStatsByTask.get(task.id) ?? { logged: 0, brk: 0, count: 0, active: 0 };
+    return {
+      task_id: task.id,
+      project_id: task.project_id,
+      project_name: projectMap.get(task.project_id)?.name || 'Project',
+      title: task.title,
+      description: task.description,
+      status: task.status,
+      priority: task.priority ?? 'medium',
+      estimated_minutes: task.estimated_minutes ?? null,
+      due_date: task.due_date ?? null,
+      blocked_reason: task.blocked_reason ?? null,
+      primary_assignee_id: primary?.user_id ?? task.primary_assignee_id ?? null,
+      primary_assignee_name: primary
+        ? profileMap.get(primary.user_id) ?? primary.user_id
+        : null,
+      collaborator_names: secondaries.map((s) => profileMap.get(s.user_id) ?? s.user_id),
+      collaborator_ids: secondaries.map((s) => s.user_id),
+      logged_seconds: stats.logged,
+      break_seconds: stats.brk,
+      entries_count: stats.count,
+      active_timers_count: stats.active,
+      updated_at: task.updated_at,
+    };
+  });
+}
+
+export async function getCompanyTimeOverview(
+  companyId?: string | null,
+  workDate?: string | null,
+): Promise<CompanyTimeOverview> {
+  const client = requireSupabase();
+  const cid = resolveCompanyId(companyId);
+  if (!cid) throw new Error('No active company workspace selected.');
+  const { data, error } = await client.rpc('get_company_time_overview', {
+    p_company_id: cid,
+    p_work_date: workDate ?? null,
+  });
+  if (error) throw new Error(error.message);
+  return data as CompanyTimeOverview;
 }

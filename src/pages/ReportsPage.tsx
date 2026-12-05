@@ -32,21 +32,33 @@ import {
   summarizeEntriesBreaks,
 } from '@/lib/breaks';
 import {
+  attachBreakSessionsToEntries,
+  buildTaskProgressSummaries,
   deleteTimeEntry,
   fetchBreakSessionsForEntries,
   fetchProjectsBundle,
+  fetchTaskAssignees,
   fetchTeamProfiles,
   fetchTimeEntries,
+  getCompanyWorkdays,
+  markWorkdayMissedEod,
 } from '@/services/api';
-import { exportEntriesToCSV, exportEntriesToExcel } from '@/lib/export';
 import {
+  exportEntriesToCSV,
+  exportEntriesToExcel,
+  type ExportAccountabilityContext,
+} from '@/lib/export';
+import {
+  DEFAULT_TIMEZONE,
   addDaysToDateString,
+  aggregateEntriesByCalendarDay,
   computeEffectiveSeconds,
   formatDurationHMS,
   formatDurationHuman,
   formatHoursDecimal,
   formatISTDate,
   formatISTTime,
+  getCompanyDateString,
   getISTDateString,
   getISTDaysInRange,
   getISTMonthBounds,
@@ -73,15 +85,30 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import type { BreakSession, Profile, Project, Task, TimeEntryWithRelations } from '@/types/database';
+import type {
+  BreakSession,
+  CompanyWorkdaysResponse,
+  Profile,
+  Project,
+  Task,
+  TaskAssignee,
+  TimeEntryWithRelations,
+  WorkdayRosterEntry,
+} from '@/types/database';
 
 type ViewMode = 'daily' | 'weekly' | 'monthly' | 'custom';
 const ALL_VALUE = '__all__';
 
 export function ReportsPage() {
-  const { user, profile, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
+  const { user, profile, activeCompanyId, activeRole, activeWorkspace, isCompanyAdmin, getServerNowMs } = useAuth();
+  const companyTz = activeWorkspace?.company_timezone || DEFAULT_TIMEZONE;
   const { toast } = useToast();
   const isAdmin = isCompanyAdmin;
+  const isSupervisor =
+    activeRole === 'owner' ||
+    activeRole === 'admin' ||
+    activeRole === 'manager' ||
+    activeRole === 'team_leader';
 
   const [viewMode, setViewMode] = useState<ViewMode>('weekly');
   const [anchorDate, setAnchorDate] = useState<string>(getISTDateString());
@@ -94,7 +121,11 @@ export function ReportsPage() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [teamProfiles, setTeamProfiles] = useState<Profile[]>([]);
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
+  const [chartEntries, setChartEntries] = useState<TimeEntryWithRelations[]>([]);
   const [monthEntries, setMonthEntries] = useState<TimeEntryWithRelations[]>([]);
+  const [workdaysReport, setWorkdaysReport] = useState<CompanyWorkdaysResponse | null>(null);
+  const [taskAssignees, setTaskAssignees] = useState<TaskAssignee[]>([]);
+  const [markingMissedKey, setMarkingMissedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [editingEntry, setEditingEntry] = useState<TimeEntryWithRelations | null>(null);
 
@@ -122,7 +153,7 @@ export function ReportsPage() {
       try {
         const [bundle, profilesList] = await Promise.all([
           fetchProjectsBundle(activeCompanyId),
-          isAdmin ? fetchTeamProfiles(activeCompanyId) : Promise.resolve([] as Profile[]),
+          isSupervisor ? fetchTeamProfiles(activeCompanyId).catch(() => [] as Profile[]) : Promise.resolve([] as Profile[]),
         ]);
         setProjects(bundle.projects);
         setTasks(bundle.tasks);
@@ -131,22 +162,25 @@ export function ReportsPage() {
         // Handled cleanly in main fetch
       }
     })();
-  }, [activeCompanyId, isAdmin, profile, user]);
+  }, [activeCompanyId, isSupervisor, profile, user]);
 
   const loadReports = useCallback(async () => {
     if (!user || !profile) return;
     setLoading(true);
     try {
-      const targetUserId = isAdmin
+      const targetUserId = isSupervisor
         ? employeeFilter !== ALL_VALUE
           ? employeeFilter
           : undefined
         : user.id;
 
-      const [rangeEntries, monthRangeEntries] = await Promise.all([
+      const rangeFetchStart = addDaysToDateString(dateRange.start, -1);
+      const monthFetchStart = addDaysToDateString(monthBounds.start, -1);
+
+      const [rangeEntriesWithPrev, monthRangeEntriesWithPrev, wdRes, assigneesRes] = await Promise.all([
         fetchTimeEntries({
           companyId: activeCompanyId,
-          startDate: dateRange.start,
+          startDate: rangeFetchStart,
           endDate: dateRange.end,
           projectId: projectFilter !== ALL_VALUE ? projectFilter : undefined,
           userId: targetUserId,
@@ -154,20 +188,35 @@ export function ReportsPage() {
         }),
         fetchTimeEntries({
           companyId: activeCompanyId,
-          startDate: monthBounds.start,
+          startDate: monthFetchStart,
           endDate: monthBounds.end,
           projectId: projectFilter !== ALL_VALUE ? projectFilter : undefined,
           userId: targetUserId,
           includeActive: true,
         }),
+        activeCompanyId
+          ? getCompanyWorkdays({
+              company_id: activeCompanyId,
+              start_date: dateRange.start,
+              end_date: dateRange.end,
+            }).catch(() => null)
+          : Promise.resolve(null),
+        activeCompanyId
+          ? fetchTaskAssignees(activeCompanyId).catch(() => [])
+          : Promise.resolve([]),
       ]);
+      setWorkdaysReport(wdRes);
+      setTaskAssignees(assigneesRes);
 
       const allEntryIds = Array.from(
-        new Set([...rangeEntries.map((item) => item.id), ...monthRangeEntries.map((item) => item.id)]),
+        new Set([
+          ...rangeEntriesWithPrev.map((item) => item.id),
+          ...monthRangeEntriesWithPrev.map((item) => item.id),
+        ]),
       );
 
-      let hydratedRange = rangeEntries;
-      let hydratedMonth = monthRangeEntries;
+      let hydratedRangeAll = rangeEntriesWithPrev;
+      let hydratedMonthAll = monthRangeEntriesWithPrev;
 
       if (allEntryIds.length > 0) {
         try {
@@ -179,21 +228,26 @@ export function ReportsPage() {
             sessionsByEntry.set(session.time_entry_id, existing);
           }
 
-          hydratedRange = rangeEntries.map((item) => ({
+          hydratedRangeAll = rangeEntriesWithPrev.map((item) => ({
             ...item,
             break_sessions: sessionsByEntry.get(item.id) ?? [],
           }));
-          hydratedMonth = monthRangeEntries.map((item) => ({
+          hydratedMonthAll = monthRangeEntriesWithPrev.map((item) => ({
             ...item,
             break_sessions: sessionsByEntry.get(item.id) ?? [],
           }));
         } catch {
-          // Retain time_entries.break_seconds fallback when break_sessions cannot be queried
+          try {
+            hydratedRangeAll = await attachBreakSessionsToEntries(rangeEntriesWithPrev, activeCompanyId);
+          } catch {
+            // Retain time_entries.break_seconds fallback when break_sessions cannot be queried
+          }
         }
       }
 
-      setEntries(hydratedRange);
-      setMonthEntries(hydratedMonth);
+      setChartEntries(hydratedRangeAll);
+      setEntries(hydratedRangeAll.filter((item) => item.work_date >= dateRange.start));
+      setMonthEntries(hydratedMonthAll);
     } catch (err) {
       toast({
         title: 'Failed to load reports',
@@ -208,7 +262,7 @@ export function ReportsPage() {
     dateRange.end,
     dateRange.start,
     employeeFilter,
-    isAdmin,
+    isSupervisor,
     monthBounds.end,
     monthBounds.start,
     profile,
@@ -222,6 +276,19 @@ export function ReportsPage() {
   }, [loadReports]);
 
   const nowMs = getServerNowMs();
+
+  const taskSummaries = useMemo(
+    () =>
+      buildTaskProgressSummaries({
+        projects,
+        tasks,
+        assignees: taskAssignees,
+        entries: monthEntries,
+        profiles: teamProfiles,
+        serverNowMs: nowMs,
+      }),
+    [monthEntries, nowMs, projects, taskAssignees, tasks, teamProfiles],
+  );
 
   // Net working seconds (completed breaks already excluded by backend; never subtract break time again)
   const totalRangeSeconds = useMemo(
@@ -342,27 +409,27 @@ export function ReportsPage() {
     [projectSummary],
   );
 
-  // Chart data across selected range (attributed to entry start work_date in IST)
+  // Chart data across selected range (split across company-timezone calendar days matching PG17)
+  const rangeDailyTotals = useMemo(() => {
+    const days = getISTDaysInRange(dateRange.start, dateRange.end);
+    return aggregateEntriesByCalendarDay(chartEntries, days, nowMs, companyTz);
+  }, [chartEntries, companyTz, dateRange.end, dateRange.start, nowMs]);
+
   const chartData = useMemo(() => {
     const days = getISTDaysInRange(dateRange.start, dateRange.end);
     return days.map((day) => {
-      const dayEntries = entries.filter((e) => e.work_date === day);
-      const daySeconds = dayEntries.reduce((acc, e) => acc + computeEffectiveSeconds(e, nowMs), 0);
-      const dayBreakSeconds = dayEntries.reduce(
-        (acc, e) => acc + (rangeBreakSummary.byEntryId.get(e.id)?.totalSeconds ?? 0),
-        0,
-      );
+      const stat = rangeDailyTotals.get(day) ?? { workSeconds: 0, breakSeconds: 0 };
       return {
         date: day,
         label:
           days.length <= 7
             ? formatISTDate(day, { weekday: 'short', day: '2-digit' })
             : day.slice(8, 10),
-        hours: Number(formatHoursDecimal(daySeconds)),
-        breakHours: Number(formatHoursDecimal(dayBreakSeconds)),
+        hours: Number(formatHoursDecimal(stat.workSeconds)),
+        breakHours: Number(formatHoursDecimal(stat.breakSeconds)),
       };
     });
-  }, [dateRange.end, dateRange.start, entries, nowMs, rangeBreakSummary]);
+  }, [dateRange.end, dateRange.start, rangeDailyTotals]);
 
   const shiftPeriod = (direction: -1 | 1) => {
     if (viewMode === 'daily') {
@@ -378,6 +445,62 @@ export function ReportsPage() {
     }
   };
 
+  const visibleRoster = useMemo(() => {
+    const raw = workdaysReport?.daily_roster ?? [];
+    if (!isSupervisor) {
+      return raw.filter((row) => row.user_id === user?.id);
+    }
+    if (employeeFilter !== ALL_VALUE) {
+      return raw.filter((row) => row.user_id === employeeFilter);
+    }
+    return raw;
+  }, [employeeFilter, isSupervisor, user?.id, workdaysReport?.daily_roster]);
+
+  const visibleTaskSummaries = useMemo(() => {
+    if (projectFilter === ALL_VALUE || projectFilter === ADHOC_PROJECT_KEY) {
+      return projectFilter === ADHOC_PROJECT_KEY ? [] : taskSummaries;
+    }
+    return taskSummaries.filter((t) => t.project_id === projectFilter);
+  }, [projectFilter, taskSummaries]);
+
+  const exportAccountability: ExportAccountabilityContext = useMemo(
+    () => ({
+      roster: visibleRoster,
+      tasks: visibleTaskSummaries,
+    }),
+    [visibleRoster, visibleTaskSummaries],
+  );
+
+  const todayIST = getCompanyDateString(nowMs, companyTz);
+
+  const handleMarkMissedEod = async (row: WorkdayRosterEntry) => {
+    const reason = window.prompt(
+      `Reason for marking ${row.full_name}'s ${row.work_date} workday as Missed EOD:`,
+      'Did not submit EOD summary before cutoff',
+    );
+    if (reason === null) return;
+    const key = `${row.user_id}:${row.work_date}`;
+    setMarkingMissedKey(key);
+    try {
+      await markWorkdayMissedEod({
+        company_id: activeCompanyId,
+        target_user_id: row.user_id,
+        work_date: row.work_date,
+        reason: reason.trim(),
+      });
+      toast({ title: 'Marked as Missed EOD', variant: 'success' });
+      await loadReports();
+    } catch (err) {
+      toast({
+        title: 'Could not mark Missed EOD',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setMarkingMissedKey(null);
+    }
+  };
+
   const filePrefix = `tymvex-timesheet-${dateRange.start}-to-${dateRange.end}`;
 
   return (
@@ -386,7 +509,7 @@ export function ReportsPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Timesheet &amp; Reports</h1>
           <p className="text-sm text-muted-foreground">
-            Daily, weekly, and monthly working-hour breakdowns with CSV and Excel export.
+            Daily, weekly, and monthly working-hour breakdowns, workday accountability, and CSV/Excel exports.
           </p>
         </div>
 
@@ -394,16 +517,16 @@ export function ReportsPage() {
           <Button
             variant="outline"
             size="sm"
-            disabled={entries.length === 0}
-            onClick={() => exportEntriesToCSV(entries, filePrefix, nowMs)}
+            disabled={entries.length === 0 && visibleRoster.length === 0}
+            onClick={() => exportEntriesToCSV(entries, filePrefix, nowMs, exportAccountability)}
           >
             <Download className="h-4 w-4" />
             Export CSV
           </Button>
           <Button
             size="sm"
-            disabled={entries.length === 0}
-            onClick={() => exportEntriesToExcel(entries, filePrefix, nowMs)}
+            disabled={entries.length === 0 && visibleRoster.length === 0}
+            onClick={() => exportEntriesToExcel(entries, filePrefix, nowMs, exportAccountability)}
           >
             <FileSpreadsheet className="h-4 w-4" />
             Export Excel
@@ -598,8 +721,8 @@ export function ReportsPage() {
           </CardTitle>
           <CardDescription className="text-xs">
             Daily net working hours (breaks excluded) and break hours from{' '}
-            {formatISTDate(dateRange.start)} to {formatISTDate(dateRange.end)} (IST, grouped by
-            entry work_date)
+            {formatISTDate(dateRange.start)} to {formatISTDate(dateRange.end)} ({companyTz},
+            allocated by calendar day)
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -845,6 +968,189 @@ export function ReportsPage() {
         </Card>
       </div>
 
+      {/* Workday Accountability Roster */}
+      {workdaysReport && (workdaysReport.workday_workflow_enabled || visibleRoster.length > 0) && (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-sm font-semibold">Workday Accountability Roster</CardTitle>
+                <CardDescription className="text-xs">
+                  Daily start/end compliance, calendar-day net work, breaks, and EOD summary audit ({formatISTDate(dateRange.start)} – {formatISTDate(dateRange.end)})
+                </CardDescription>
+              </div>
+              <Badge variant={workdaysReport.workday_workflow_enabled ? 'success' : 'secondary'}>
+                {workdaysReport.workday_workflow_enabled ? 'Workflow Enforced' : 'Workflow Optional'}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="p-0">
+            {visibleRoster.length === 0 ? (
+              <p className="py-6 text-center text-xs text-muted-foreground">
+                No workday records for the selected range.
+              </p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Date</TableHead>
+                    <TableHead>Employee</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Net Work</TableHead>
+                    <TableHead className="text-right">Break</TableHead>
+                    <TableHead>Daily Summary / Recovery Notes</TableHead>
+                    {isSupervisor && workdaysReport.workday_workflow_enabled && (
+                      <TableHead className="text-right">Action</TableHead>
+                    )}
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {visibleRoster.slice(0, 50).map((row) => {
+                    const canMarkMissed =
+                      (activeRole === 'owner' || activeRole === 'admin' || activeRole === 'manager') &&
+                      workdaysReport.workday_workflow_enabled &&
+                      row.work_date < todayIST &&
+                      (row.status === 'not_started' || row.status === 'active');
+                    const rowKey = `${row.user_id}:${row.work_date}`;
+                    return (
+                      <TableRow key={rowKey}>
+                        <TableCell className="whitespace-nowrap text-xs">
+                          {formatISTDate(row.work_date)}
+                        </TableCell>
+                        <TableCell className="text-xs font-medium">
+                          <div>{row.full_name}</div>
+                          <div className="text-[11px] capitalize text-muted-foreground">
+                            {row.role.replace('_', ' ')}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            variant={
+                              row.status === 'submitted'
+                                ? 'success'
+                                : row.status === 'active'
+                                  ? 'default'
+                                  : row.status === 'missed_eod'
+                                    ? 'destructive'
+                                    : 'secondary'
+                            }
+                            className="capitalize"
+                          >
+                            {row.late_submitted_at ? 'late submitted' : row.status.replace('_', ' ')}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs tabular-nums">
+                          {formatDurationHuman(row.total_work_seconds)}
+                        </TableCell>
+                        <TableCell className="text-right font-mono text-xs text-muted-foreground tabular-nums">
+                          {row.total_break_seconds > 0
+                            ? formatDurationHuman(row.total_break_seconds)
+                            : '—'}
+                        </TableCell>
+                        <TableCell className="max-w-[300px] text-xs text-muted-foreground">
+                          <div className="truncate">{row.eod_summary || '—'}</div>
+                          {row.missed_reason && (
+                            <div className="truncate text-[11px] text-destructive">
+                              Missed: {row.missed_reason}
+                            </div>
+                          )}
+                          {row.late_submitted_at && (
+                            <div className="truncate text-[11px] text-amber-700 dark:text-amber-400">
+                              Recovered late at {formatISTTime(row.late_submitted_at)}
+                            </div>
+                          )}
+                        </TableCell>
+                        {isSupervisor && workdaysReport.workday_workflow_enabled && (
+                          <TableCell className="text-right">
+                            {canMarkMissed ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={markingMissedKey === rowKey}
+                                onClick={() => void handleMarkMissedEod(row)}
+                              >
+                                {markingMissedKey === rowKey && (
+                                  <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                                )}
+                                Mark Missed EOD
+                              </Button>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">—</span>
+                            )}
+                          </TableCell>
+                        )}
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Task Progress & Accountability */}
+      {visibleTaskSummaries.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-sm font-semibold">Task Progress &amp; Ownership</CardTitle>
+            <CardDescription className="text-xs">
+              Task status, primary accountability owner, collaborators, and server-aggregated hours
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Project / Task</TableHead>
+                  <TableHead>Primary Owner</TableHead>
+                  <TableHead>Collaborators</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Priority</TableHead>
+                  <TableHead className="text-right">Logged</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {visibleTaskSummaries.slice(0, 30).map((t) => (
+                  <TableRow key={t.task_id}>
+                    <TableCell className="text-xs">
+                      <div className="font-medium">{t.title}</div>
+                      <div className="text-[11px] text-muted-foreground">{t.project_name}</div>
+                    </TableCell>
+                    <TableCell className="text-xs">{t.primary_assignee_name || '—'}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {t.collaborator_names.length > 0 ? t.collaborator_names.join(', ') : '—'}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant="outline" className="capitalize">
+                        {t.status.replace('_', ' ')}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          t.priority === 'urgent'
+                            ? 'destructive'
+                            : t.priority === 'high'
+                              ? 'warning'
+                              : 'secondary'
+                        }
+                        className="capitalize"
+                      >
+                        {t.priority}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs tabular-nums">
+                      {formatDurationHuman(t.logged_seconds)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+
       {/* Daily Time Records Table */}
       <Card>
         <CardHeader>
@@ -1014,6 +1320,7 @@ export function ReportsPage() {
             editingEntry?.profile?.full_name || editingEntry?.profile?.email || undefined
           }
           editingEntry={editingEntry}
+          canEditCompletedTimestamps={isAdmin}
           onSaved={loadReports}
         />
       )}

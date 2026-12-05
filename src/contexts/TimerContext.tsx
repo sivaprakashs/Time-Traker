@@ -25,7 +25,7 @@ interface TimerContextValue {
   mutating: boolean;
   refreshActiveTimer: () => Promise<void>;
   startTimer: (params: {
-    projectId: string;
+    projectId: string | null;
     taskId?: string | null;
     description?: string;
   }) => Promise<TimeEntryWithRelations>;
@@ -38,12 +38,12 @@ interface TimerContextValue {
   resumeTimer: () => Promise<TimeEntryWithRelations>;
   stopTimer: (overrides?: {
     description?: string;
-    projectId?: string;
+    projectId?: string | null;
     taskId?: string | null;
   }) => Promise<TimeEntryWithRelations>;
   updateActiveDetails: (patch: {
     description?: string;
-    project_id?: string;
+    project_id?: string | null;
     task_id?: string | null;
   }) => Promise<void>;
 }
@@ -234,7 +234,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     taskId = null,
     description = '',
   }: {
-    projectId: string;
+    projectId: string | null;
     taskId?: string | null;
     description?: string;
   }) => {
@@ -243,7 +243,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
       if (!supabase) throw new Error('Supabase is not configured');
       const { data, error } = await supabase.rpc('start_timer', {
         p_project_id: projectId,
-        p_task_id: taskId || null,
+        p_task_id: projectId ? taskId || null : null,
         p_description: description,
         p_company_id: activeCompanyId,
       });
@@ -322,7 +322,7 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
 
   const stopTimer = async (overrides?: {
     description?: string;
-    projectId?: string;
+    projectId?: string | null;
     taskId?: string | null;
   }) => {
     if (!supabase || !activeTimer) throw new Error('No active timer');
@@ -333,11 +333,14 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
     return runExclusiveMutation(async () => {
       if (!supabase) throw new Error('Supabase is not configured');
       try {
+        const setProjectNull = overrides?.projectId === null;
         const { data, error } = await supabase.rpc('stop_timer', {
           p_entry_id: entrySnapshot.id,
           p_description: overrides?.description ?? null,
           p_project_id: overrides?.projectId ?? null,
-          p_task_id: overrides?.taskId ?? null,
+          p_task_id: setProjectNull ? null : (overrides?.taskId ?? null),
+          p_set_project_null: setProjectNull,
+          p_set_task_null: setProjectNull || overrides?.taskId === null,
         });
         if (error) throw new Error(error.message);
         const { entry } = await hydrateEntryById((data as { id: string }).id);
@@ -353,16 +356,18 @@ export function TimerProvider({ children }: { children: React.ReactNode }) {
 
   const updateActiveDetails = async (patch: {
     description?: string;
-    project_id?: string;
+    project_id?: string | null;
     task_id?: string | null;
   }) => {
     if (!supabase || !activeTimer) return;
+    const setProjectNull = patch.project_id === null;
     const { data, error } = await supabase.rpc('update_time_entry', {
       p_entry_id: activeTimer.id,
       p_project_id: patch.project_id ?? null,
-      p_task_id: patch.task_id || null,
-      p_set_task_null: patch.task_id === null,
+      p_task_id: setProjectNull ? null : (patch.task_id || null),
+      p_set_task_null: setProjectNull || patch.task_id === null,
       p_description: patch.description ?? null,
+      p_set_project_null: setProjectNull,
     });
     if (error) throw new Error(error.message);
     const { entry, breaks } = await hydrateEntryById((data as { id: string }).id);

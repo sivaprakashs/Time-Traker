@@ -7,7 +7,9 @@ import {
   Plus,
   RotateCcw,
   Trash2,
+  UserCheck,
   UserPlus,
+  Users,
 } from 'lucide-react';
 import {
   Bar,
@@ -22,16 +24,21 @@ import {
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/ui/toast';
 import {
+  archiveTask,
+  assignTaskMembers,
+  buildTaskProgressSummaries,
   createProject,
-  createTask,
+  createProjectTask,
   deleteProject,
   deleteTask,
   fetchProjectsBundle,
+  fetchTaskAssignees,
   fetchTeamProfiles,
   fetchTimeEntries,
+  getProjectMemberDirectory,
   setProjectMembers,
   updateProject,
-  updateTask,
+  updateTaskStatus,
 } from '@/services/api';
 import { computeEffectiveSeconds, formatDurationHuman, formatHoursDecimal } from '@/lib/timezone';
 import { cn, PROJECT_COLORS } from '@/lib/utils';
@@ -69,20 +76,35 @@ import type {
   Profile,
   Project,
   ProjectMember,
+  ProjectMemberDirectoryEntry,
   Task,
+  TaskPriority,
+  TaskProgressSummaryRow,
   TaskStatus,
   TimeEntryWithRelations,
 } from '@/types/database';
 
 export function ProjectsPage() {
-  const { user, activeCompanyId, isCompanyAdmin, getServerNowMs } = useAuth();
+  const { user, activeCompanyId, activeRole, isCompanyAdmin, getServerNowMs } = useAuth();
   const { toast } = useToast();
   const isAdmin = isCompanyAdmin;
+  const isSupervisor =
+    activeRole === 'owner' ||
+    activeRole === 'admin' ||
+    activeRole === 'manager' ||
+    activeRole === 'team_leader';
+  const canManageProjectRoster =
+    activeRole === 'owner' || activeRole === 'admin' || activeRole === 'manager';
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [taskSummaries, setTaskSummaries] = useState<TaskProgressSummaryRow[]>([]);
   const [members, setMembers] = useState<ProjectMember[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [directoryState, setDirectoryState] = useState<{
+    projectId: string | null;
+    members: ProjectMemberDirectoryEntry[];
+  }>({ projectId: null, members: [] });
   const [entries, setEntries] = useState<TimeEntryWithRelations[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -103,7 +125,20 @@ export function ProjectsPage() {
   const [taskOpen, setTaskOpen] = useState(false);
   const [taskTitle, setTaskTitle] = useState('');
   const [taskDesc, setTaskDesc] = useState('');
+  const [taskPriority, setTaskPriority] = useState<TaskPriority>('medium');
+  const [taskPrimaryAssigneeId, setTaskPrimaryAssigneeId] = useState<string>('');
+  const [taskCollaboratorIds, setTaskCollaboratorIds] = useState<string[]>([]);
+  const [taskEstimatedMinutes, setTaskEstimatedMinutes] = useState<string>('');
+  const [taskDueDate, setTaskDueDate] = useState<string>('');
   const [taskSaving, setTaskSaving] = useState(false);
+
+  // Assign Task Members Dialog
+  const [taskAssignOpen, setTaskAssignOpen] = useState(false);
+  const [editingAssignTask, setEditingAssignTask] = useState<TaskProgressSummaryRow | null>(null);
+  const [editPrimaryAssigneeId, setEditPrimaryAssigneeId] = useState<string>('');
+  const [editCollaboratorIds, setEditCollaboratorIds] = useState<string[]>([]);
+  const [editAssignNote, setEditAssignNote] = useState<string>('');
+  const [taskAssignSaving, setTaskAssignSaving] = useState(false);
 
   // Assign Members Dialog
   const [assignOpen, setAssignOpen] = useState(false);
@@ -114,16 +149,26 @@ export function ProjectsPage() {
     if (!user) return;
     setLoading(true);
     try {
-      const [bundle, timeData, teamList] = await Promise.all([
+      const [bundle, assigneesRes, timeData, teamList] = await Promise.all([
         fetchProjectsBundle(activeCompanyId),
+        fetchTaskAssignees(activeCompanyId).catch(() => []),
         fetchTimeEntries({ companyId: activeCompanyId, includeActive: true }),
-        isAdmin ? fetchTeamProfiles(activeCompanyId) : Promise.resolve([] as Profile[]),
+        isSupervisor ? fetchTeamProfiles(activeCompanyId).catch(() => [] as Profile[]) : Promise.resolve([] as Profile[]),
       ]);
       setProjects(bundle.projects);
       setTasks(bundle.tasks);
       setMembers(bundle.members);
       setEntries(timeData);
       setProfiles(teamList);
+      setTaskSummaries(
+        buildTaskProgressSummaries({
+          projects: bundle.projects,
+          tasks: bundle.tasks,
+          assignees: assigneesRes,
+          entries: timeData,
+          profiles: teamList,
+        }),
+      );
 
       if (bundle.projects.length > 0) {
         setSelectedProjectId((prev) =>
@@ -141,11 +186,40 @@ export function ProjectsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeCompanyId, isAdmin, toast, user]);
+  }, [activeCompanyId, isSupervisor, toast, user]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!selectedProjectId || !isSupervisor) {
+      return;
+    }
+    let cancelled = false;
+    getProjectMemberDirectory(selectedProjectId)
+      .then((res) => {
+        if (!cancelled) {
+          setDirectoryState({ projectId: selectedProjectId, members: res.members ?? [] });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDirectoryState({ projectId: selectedProjectId, members: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSupervisor, selectedProjectId]);
+
+  const memberDirectory = useMemo(
+    () =>
+      selectedProjectId && isSupervisor && directoryState.projectId === selectedProjectId
+        ? directoryState.members
+        : [],
+    [directoryState, isSupervisor, selectedProjectId],
+  );
 
   const nowMs = getServerNowMs();
 
@@ -158,14 +232,25 @@ export function ProjectsPage() {
     return map;
   }, [entries, nowMs]);
 
+  const taskSummaryById = useMemo(() => {
+    const map = new Map<string, TaskProgressSummaryRow>();
+    for (const row of taskSummaries) {
+      map.set(row.task_id, row);
+    }
+    return map;
+  }, [taskSummaries]);
+
   const secondsByTask = useMemo(() => {
     const map = new Map<string, number>();
+    for (const row of taskSummaries) {
+      map.set(row.task_id, row.logged_seconds);
+    }
     for (const e of entries) {
-      if (!e.task_id) continue;
+      if (!e.task_id || map.has(e.task_id)) continue;
       map.set(e.task_id, (map.get(e.task_id) ?? 0) + computeEffectiveSeconds(e, nowMs));
     }
     return map;
-  }, [entries, nowMs]);
+  }, [entries, nowMs, taskSummaries]);
 
   const visibleProjects = useMemo(() => {
     if (statusFilter === 'all') return projects;
@@ -183,11 +268,30 @@ export function ProjectsPage() {
   );
 
   const selectedProjectMembers = useMemo(() => {
-    const userIds = new Set(
-      members.filter((m) => m.project_id === selectedProjectId).map((m) => m.user_id),
-    );
-    return profiles.filter((p) => userIds.has(p.id));
-  }, [members, profiles, selectedProjectId]);
+    const dirMap = new Map(memberDirectory.map((m) => [m.user_id, m]));
+    const userIds = new Set<string>([
+      ...memberDirectory.map((m) => m.user_id),
+      ...members.filter((m) => m.project_id === selectedProjectId).map((m) => m.user_id),
+    ]);
+    const profMap = new Map(profiles.map((p) => [p.id, p]));
+    return Array.from(userIds).map((uid) => {
+      const dir = dirMap.get(uid);
+      const prof = profMap.get(uid);
+      return {
+        user_id: uid,
+        full_name: dir?.full_name || prof?.full_name || prof?.email || 'Member',
+        email: prof?.email,
+        role: dir?.role || prof?.role || 'employee',
+        is_project_member: true,
+        can_assign_in_scope: isAdmin || isSupervisor,
+      };
+    });
+  }, [isAdmin, isSupervisor, memberDirectory, members, profiles, selectedProjectId]);
+
+  const assignableDirectoryEntries = useMemo(
+    () => selectedProjectMembers.filter((m) => m.can_assign_in_scope || isAdmin),
+    [isAdmin, selectedProjectMembers],
+  );
 
   const projectReportChartData = useMemo(
     () =>
@@ -288,18 +392,37 @@ export function ProjectsPage() {
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !selectedProjectId || !taskTitle.trim()) return;
+    if (!taskPrimaryAssigneeId) {
+      toast({
+        title: 'Select primary assignee',
+        description: 'Every project task requires one primary assignee.',
+        variant: 'error',
+      });
+      return;
+    }
     setTaskSaving(true);
     try {
-      await createTask({
+      const estMins = taskEstimatedMinutes.trim() ? Number(taskEstimatedMinutes) : null;
+      await createProjectTask({
         project_id: selectedProjectId,
-        title: taskTitle,
-        description: taskDesc,
-        created_by: user.id,
+        title: taskTitle.trim(),
+        description: taskDesc.trim(),
+        primary_assignee_id: taskPrimaryAssigneeId,
+        collaborator_ids: taskCollaboratorIds.filter((id) => id !== taskPrimaryAssigneeId),
+        priority: taskPriority,
+        estimated_minutes: estMins && Number.isFinite(estMins) ? Math.floor(estMins) : null,
+        due_date: taskDueDate || null,
+        status: 'todo',
       });
       setTaskOpen(false);
       setTaskTitle('');
       setTaskDesc('');
-      toast({ title: 'Task added', variant: 'success' });
+      setTaskPriority('medium');
+      setTaskPrimaryAssigneeId('');
+      setTaskCollaboratorIds([]);
+      setTaskEstimatedMinutes('');
+      setTaskDueDate('');
+      toast({ title: 'Task created & assigned', variant: 'success' });
       await loadData();
     } catch (err) {
       toast({
@@ -312,10 +435,84 @@ export function ProjectsPage() {
     }
   };
 
+  const openTaskAssignDialog = (task: Task) => {
+    const summary = taskSummaryById.get(task.id);
+    setEditingAssignTask(
+      summary ?? {
+        task_id: task.id,
+        project_id: task.project_id,
+        project_name: selectedProject?.name ?? '',
+        title: task.title,
+        description: task.description,
+        status: task.status,
+        priority: task.priority ?? 'medium',
+        estimated_minutes: task.estimated_minutes ?? null,
+        due_date: task.due_date ?? null,
+        blocked_reason: task.blocked_reason ?? null,
+        primary_assignee_id: task.primary_assignee_id ?? null,
+        primary_assignee_name: null,
+        collaborator_names: [],
+        collaborator_ids: [],
+        logged_seconds: secondsByTask.get(task.id) ?? 0,
+        break_seconds: 0,
+        entries_count: 0,
+        active_timers_count: 0,
+        updated_at: task.updated_at,
+      },
+    );
+    setEditPrimaryAssigneeId(summary?.primary_assignee_id || task.primary_assignee_id || '');
+    setEditCollaboratorIds(summary?.collaborator_ids ?? []);
+    setEditAssignNote('');
+    setTaskAssignOpen(true);
+  };
+
+  const handleSaveTaskAssignments = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingAssignTask || !editPrimaryAssigneeId) return;
+    setTaskAssignSaving(true);
+    try {
+      await assignTaskMembers({
+        task_id: editingAssignTask.task_id,
+        primary_assignee_id: editPrimaryAssigneeId,
+        collaborator_ids: editCollaboratorIds.filter((id) => id !== editPrimaryAssigneeId),
+        note: editAssignNote.trim(),
+      });
+      setTaskAssignOpen(false);
+      toast({ title: 'Task assignees updated', variant: 'success' });
+      await loadData();
+    } catch (err) {
+      toast({
+        title: 'Failed to update task assignees',
+        description: err instanceof Error ? err.message : 'Unexpected error',
+        variant: 'error',
+      });
+    } finally {
+      setTaskAssignSaving(false);
+    }
+  };
+
   const handleTaskStatusChange = async (taskId: string, status: TaskStatus) => {
     try {
-      await updateTask(taskId, { status });
-      setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status } : t)));
+      if (status === 'archived') {
+        await archiveTask(taskId);
+      } else {
+        let blockedReason: string | null = null;
+        if (status === 'blocked') {
+          const entered = window.prompt('Reason this task is blocked (required):', '');
+          if (entered === null || !entered.trim()) {
+            toast({
+              title: 'Blocked reason required',
+              description: 'Provide a clear blocker note before marking a task as Blocked.',
+              variant: 'error',
+            });
+            return;
+          }
+          blockedReason = entered.trim();
+        }
+        await updateTaskStatus(taskId, status, blockedReason);
+      }
+      toast({ title: 'Task status updated', variant: 'success' });
+      await loadData();
     } catch (err) {
       toast({
         title: 'Failed to update task',
@@ -331,6 +528,7 @@ export function ProjectsPage() {
       await deleteTask(taskId);
       setTasks((prev) => prev.filter((t) => t.id !== taskId));
       toast({ title: 'Task deleted' });
+      await loadData();
     } catch (err) {
       toast({
         title: 'Delete failed',
@@ -340,12 +538,18 @@ export function ProjectsPage() {
     }
   };
 
-  const openAssignDialog = () => {
+  const openAssignDialog = async () => {
     if (!selectedProjectId) return;
-    const currentIds = members
-      .filter((m) => m.project_id === selectedProjectId)
-      .map((m) => m.user_id);
-    setAssignMemberIds(currentIds);
+    try {
+      const res = await getProjectMemberDirectory(selectedProjectId);
+      setDirectoryState({ projectId: selectedProjectId, members: res.members ?? [] });
+      setAssignMemberIds((res.members ?? []).map((m) => m.user_id));
+    } catch {
+      const currentIds = members
+        .filter((m) => m.project_id === selectedProjectId)
+        .map((m) => m.user_id);
+      setAssignMemberIds(currentIds);
+    }
     setAssignOpen(true);
   };
 
@@ -353,9 +557,14 @@ export function ProjectsPage() {
     if (!selectedProjectId || !user) return;
     setAssignSaving(true);
     try {
-      await setProjectMembers(selectedProjectId, assignMemberIds, user.id);
+      const res = await setProjectMembers(selectedProjectId, assignMemberIds, user.id);
       setAssignOpen(false);
-      toast({ title: 'Project members updated', variant: 'success' });
+      toast({
+        title: res.changed ? 'Project members updated' : 'Project roster unchanged',
+        variant: res.changed ? 'success' : 'default',
+      });
+      const updatedDir = await getProjectMemberDirectory(selectedProjectId).catch(() => null);
+      setDirectoryState({ projectId: selectedProjectId, members: updatedDir?.members ?? [] });
       await loadData();
     } catch (err) {
       toast({
@@ -508,37 +717,41 @@ export function ProjectsPage() {
                           </CardDescription>
                         </div>
 
-                        {isAdmin && (
+                        {(canManageProjectRoster || isAdmin) && (
                           <div className="flex items-center gap-1.5">
-                            <Button variant="outline" size="sm" onClick={openAssignDialog}>
+                            <Button variant="outline" size="sm" onClick={() => void openAssignDialog()}>
                               <UserPlus className="h-3.5 w-3.5" />
-                              Assign Members
+                              Manage Members
                             </Button>
-                            <Button
-                              variant="outline"
-                              size="icon-sm"
-                              onClick={() => void handleArchiveToggle(selectedProject)}
-                              title={
-                                selectedProject.status === 'active'
-                                  ? 'Archive project'
-                                  : 'Restore project'
-                              }
-                            >
-                              {selectedProject.status === 'active' ? (
-                                <Archive className="h-3.5 w-3.5" />
-                              ) : (
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              )}
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              className="text-destructive hover:text-destructive"
-                              onClick={() => void handleDeleteProject(selectedProject)}
-                              title="Delete project"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
+                            {isAdmin && (
+                              <>
+                                <Button
+                                  variant="outline"
+                                  size="icon-sm"
+                                  onClick={() => void handleArchiveToggle(selectedProject)}
+                                  title={
+                                    selectedProject.status === 'active'
+                                      ? 'Archive project'
+                                      : 'Restore project'
+                                  }
+                                >
+                                  {selectedProject.status === 'active' ? (
+                                    <Archive className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                  )}
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  className="text-destructive hover:text-destructive"
+                                  onClick={() => void handleDeleteProject(selectedProject)}
+                                  title="Delete project"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </>
+                            )}
                           </div>
                         )}
                       </div>
@@ -562,19 +775,19 @@ export function ProjectsPage() {
                     </CardHeader>
 
                     <CardContent className="space-y-5 pt-5">
-                      {isAdmin && (
+                      {(isSupervisor || isAdmin) && (
                         <div>
                           <p className="mb-2 text-xs font-medium text-muted-foreground">
-                            Assigned Team Members
+                            Assigned Team Members ({selectedProjectMembers.length})
                           </p>
                           {selectedProjectMembers.length === 0 ? (
                             <p className="text-xs text-muted-foreground">
-                              No team members assigned yet. Click &ldquo;Assign Members&rdquo; to grant access.
+                              No team members visible in scope yet. Click &ldquo;Manage Members&rdquo; to assign access.
                             </p>
                           ) : (
                             <div className="flex flex-wrap gap-1.5">
                               {selectedProjectMembers.map((member) => (
-                                <Badge key={member.id} variant="secondary">
+                                <Badge key={member.user_id} variant="secondary">
                                   {member.full_name || member.email}
                                 </Badge>
                               ))}
@@ -588,8 +801,20 @@ export function ProjectsPage() {
                           <p className="text-xs font-medium text-muted-foreground">
                             Project Tasks ({selectedProjectTasks.length})
                           </p>
-                          {isAdmin && (
-                            <Button size="sm" variant="outline" onClick={() => setTaskOpen(true)}>
+                          {isSupervisor && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                if (
+                                  !taskPrimaryAssigneeId &&
+                                  assignableDirectoryEntries.length > 0
+                                ) {
+                                  setTaskPrimaryAssigneeId(assignableDirectoryEntries[0].user_id);
+                                }
+                                setTaskOpen(true);
+                              }}
+                            >
                               <Plus className="h-3.5 w-3.5" />
                               Add Task
                             </Button>
@@ -602,57 +827,123 @@ export function ProjectsPage() {
                           </div>
                         ) : (
                           <div className="divide-y divide-border rounded-md border border-border">
-                            {selectedProjectTasks.map((task) => (
-                              <div
-                                key={task.id}
-                                className="flex items-center justify-between gap-3 px-3.5 py-2.5"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-sm font-medium truncate">{task.title}</p>
-                                  {task.description && (
-                                    <p className="text-xs text-muted-foreground truncate">
-                                      {task.description}
-                                    </p>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                                    {formatDurationHuman(secondsByTask.get(task.id) ?? 0)}
-                                  </span>
-                                  {isAdmin ? (
-                                    <>
+                            {selectedProjectTasks.map((task) => {
+                              const summary = taskSummaryById.get(task.id);
+                              const isMyTask =
+                                Boolean(user) &&
+                                (summary?.primary_assignee_id === user?.id ||
+                                  summary?.collaborator_ids.includes(user!.id) ||
+                                  task.primary_assignee_id === user?.id);
+                              const canChangeStatus = isSupervisor || isMyTask;
+
+                              return (
+                                <div
+                                  key={task.id}
+                                  className="flex flex-col gap-2 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+                                >
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="text-sm font-medium truncate">{task.title}</p>
+                                      {(summary?.priority || task.priority) && (
+                                        <Badge
+                                          variant={
+                                            (summary?.priority || task.priority) === 'urgent'
+                                              ? 'destructive'
+                                              : (summary?.priority || task.priority) === 'high'
+                                                ? 'warning'
+                                                : 'secondary'
+                                          }
+                                          className="text-[10px] uppercase"
+                                        >
+                                          {summary?.priority || task.priority}
+                                        </Badge>
+                                      )}
+                                      {summary && summary.active_timers_count > 0 && (
+                                        <Badge variant="success" className="text-[10px]">
+                                          {summary.active_timers_count} live
+                                        </Badge>
+                                      )}
+                                    </div>
+                                    {task.description && (
+                                      <p className="text-xs text-muted-foreground truncate">
+                                        {task.description}
+                                      </p>
+                                    )}
+                                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                                      <span className="inline-flex items-center gap-1">
+                                        <UserCheck className="h-3 w-3" />
+                                        Primary: {summary?.primary_assignee_name || 'Unassigned'}
+                                      </span>
+                                      {summary && summary.collaborator_names.length > 0 && (
+                                        <span className="inline-flex items-center gap-1">
+                                          <Users className="h-3 w-3" />
+                                          +{summary.collaborator_names.join(', ')}
+                                        </span>
+                                      )}
+                                      {(summary?.due_date || task.due_date) && (
+                                        <span>Due: {summary?.due_date || task.due_date}</span>
+                                      )}
+                                      {(summary?.blocked_reason || task.blocked_reason) &&
+                                        task.status === 'blocked' && (
+                                          <span className="text-destructive">
+                                            Blocked: {summary?.blocked_reason || task.blocked_reason}
+                                          </span>
+                                        )}
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                                      {formatDurationHuman(secondsByTask.get(task.id) ?? 0)}
+                                    </span>
+                                    {canChangeStatus && task.status !== 'archived' ? (
                                       <Select
                                         value={task.status}
                                         onValueChange={(val) =>
                                           void handleTaskStatusChange(task.id, val as TaskStatus)
                                         }
                                       >
-                                        <SelectTrigger className="h-7 w-28 text-xs">
+                                        <SelectTrigger className="h-7 w-32 text-xs">
                                           <SelectValue />
                                         </SelectTrigger>
                                         <SelectContent>
                                           <SelectItem value="todo">To do</SelectItem>
                                           <SelectItem value="in_progress">In progress</SelectItem>
+                                          <SelectItem value="blocked">Blocked</SelectItem>
                                           <SelectItem value="done">Done</SelectItem>
+                                          {isAdmin && <SelectItem value="archived">Archive</SelectItem>}
                                         </SelectContent>
                                       </Select>
+                                    ) : (
+                                      <Badge variant="outline" className="capitalize">
+                                        {task.status.replace('_', ' ')}
+                                      </Badge>
+                                    )}
+                                    {isSupervisor && task.status !== 'archived' && (
+                                      <Button
+                                        variant="ghost"
+                                        size="icon-sm"
+                                        className="h-7 w-7"
+                                        onClick={() => openTaskAssignDialog(task)}
+                                        title="Manage task assignees"
+                                      >
+                                        <UserPlus className="h-3.5 w-3.5" />
+                                      </Button>
+                                    )}
+                                    {isAdmin && (
                                       <Button
                                         variant="ghost"
                                         size="icon-sm"
                                         className="h-7 w-7 text-destructive hover:text-destructive"
                                         onClick={() => void handleDeleteTask(task.id)}
+                                        title="Delete task"
                                       >
                                         <Trash2 className="h-3.5 w-3.5" />
                                       </Button>
-                                    </>
-                                  ) : (
-                                    <Badge variant="outline" className="capitalize">
-                                      {task.status.replace('_', ' ')}
-                                    </Badge>
-                                  )}
+                                    )}
+                                  </div>
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -879,9 +1170,9 @@ export function ProjectsPage() {
       <Dialog open={taskOpen} onOpenChange={setTaskOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Add Task</DialogTitle>
+            <DialogTitle>Create &amp; Assign Project Task</DialogTitle>
             <DialogDescription>
-              Create a trackable task under {selectedProject?.name}.
+              Create a trackable task under {selectedProject?.name} with one primary owner and optional collaborators.
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateTask} className="space-y-4">
@@ -895,6 +1186,84 @@ export function ProjectsPage() {
                 onChange={(e) => setTaskTitle(e.target.value)}
               />
             </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>Primary Assignee *</Label>
+                <Select value={taskPrimaryAssigneeId} onValueChange={setTaskPrimaryAssigneeId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Choose primary owner" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {assignableDirectoryEntries.map((m) => (
+                      <SelectItem key={m.user_id} value={m.user_id}>
+                        {m.full_name || m.email}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>Priority</Label>
+                <Select value={taskPriority} onValueChange={(v) => setTaskPriority(v as TaskPriority)}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="low">Low</SelectItem>
+                    <SelectItem value="medium">Medium</SelectItem>
+                    <SelectItem value="high">High</SelectItem>
+                    <SelectItem value="urgent">Urgent</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="taskEstMins">Est. Minutes</Label>
+                <Input
+                  id="taskEstMins"
+                  type="number"
+                  min={1}
+                  placeholder="240"
+                  value={taskEstimatedMinutes}
+                  onChange={(e) => setTaskEstimatedMinutes(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="taskDueDate">Due Date</Label>
+                <Input
+                  id="taskDueDate"
+                  type="date"
+                  value={taskDueDate}
+                  onChange={(e) => setTaskDueDate(e.target.value)}
+                />
+              </div>
+            </div>
+            {assignableDirectoryEntries.length > 1 && (
+              <div className="space-y-1.5">
+                <Label>Collaborators (Optional)</Label>
+                <div className="max-h-32 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+                  {assignableDirectoryEntries
+                    .filter((m) => m.user_id !== taskPrimaryAssigneeId)
+                    .map((m) => {
+                      const checked = taskCollaboratorIds.includes(m.user_id);
+                      return (
+                        <label
+                          key={m.user_id}
+                          className="flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-muted/50 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setTaskCollaboratorIds((prev) => toggleIdInList(prev, m.user_id))
+                            }
+                          />
+                          <span>{m.full_name || m.email}</span>
+                        </label>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="taskDesc">Description (Optional)</Label>
               <Textarea
@@ -907,9 +1276,81 @@ export function ProjectsPage() {
               <Button type="button" variant="outline" onClick={() => setTaskOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={taskSaving}>
+              <Button type="submit" disabled={taskSaving || !taskPrimaryAssigneeId}>
                 {taskSaving && <Loader2 className="h-4 w-4 animate-spin" />}
-                Add Task
+                Create Task
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Assign Task Members Dialog */}
+      <Dialog open={taskAssignOpen} onOpenChange={setTaskAssignOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Update Task Assignees</DialogTitle>
+            <DialogDescription>
+              Reassign primary responsibility and collaborators for {editingAssignTask?.title}.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSaveTaskAssignments} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label>Primary Assignee *</Label>
+              <Select value={editPrimaryAssigneeId} onValueChange={setEditPrimaryAssigneeId}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Choose primary owner" />
+                </SelectTrigger>
+                <SelectContent>
+                  {assignableDirectoryEntries.map((m) => (
+                    <SelectItem key={m.user_id} value={m.user_id}>
+                      {m.full_name || m.email}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Collaborators</Label>
+              <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+                {assignableDirectoryEntries
+                  .filter((m) => m.user_id !== editPrimaryAssigneeId)
+                  .map((m) => {
+                    const checked = editCollaboratorIds.includes(m.user_id);
+                    return (
+                      <label
+                        key={m.user_id}
+                        className="flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-muted/50 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setEditCollaboratorIds((prev) => toggleIdInList(prev, m.user_id))
+                          }
+                        />
+                        <span>{m.full_name || m.email}</span>
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="assignNoteInput">Handoff Note (Optional)</Label>
+              <Input
+                id="assignNoteInput"
+                placeholder="Reason or handoff instructions..."
+                value={editAssignNote}
+                onChange={(e) => setEditAssignNote(e.target.value)}
+              />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setTaskAssignOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={taskAssignSaving || !editPrimaryAssigneeId}>
+                {taskAssignSaving && <Loader2 className="h-4 w-4 animate-spin" />}
+                Save Task Assignees
               </Button>
             </DialogFooter>
           </form>
@@ -920,30 +1361,48 @@ export function ProjectsPage() {
       <Dialog open={assignOpen} onOpenChange={setAssignOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Assign Team Members</DialogTitle>
+            <DialogTitle>Manage Project Members</DialogTitle>
             <DialogDescription>
-              Choose which employees can view and log time against {selectedProject?.name}.
+              Choose which employees in your scope can view and log time against {selectedProject?.name}.
             </DialogDescription>
           </DialogHeader>
           <div className="max-h-64 space-y-1 overflow-y-auto rounded-md border border-border p-2">
-            {profiles.map((member) => {
-              const checked = assignMemberIds.includes(member.id);
+            {(profiles.length > 0
+              ? profiles.map((p) => ({
+                  user_id: p.id,
+                  full_name: p.full_name,
+                  email: p.email,
+                  role: p.role,
+                  can_assign_in_scope: isAdmin || isSupervisor,
+                }))
+              : selectedProjectMembers
+            ).map((member) => {
+              const checked = assignMemberIds.includes(member.user_id);
               return (
                 <label
-                  key={member.id}
-                  className="flex items-center justify-between rounded px-2.5 py-2 text-sm hover:bg-muted/50 cursor-pointer"
+                  key={member.user_id}
+                  className={cn(
+                    'flex items-center justify-between rounded px-2.5 py-2 text-sm',
+                    member.can_assign_in_scope
+                      ? 'hover:bg-muted/50 cursor-pointer'
+                      : 'opacity-60 cursor-not-allowed',
+                  )}
                 >
                   <div className="flex items-center gap-2.5">
                     <input
                       type="checkbox"
+                      disabled={!member.can_assign_in_scope}
                       checked={checked}
                       onChange={() =>
-                        setAssignMemberIds((prev) => toggleIdInList(prev, member.id))
+                        setAssignMemberIds((prev) => toggleIdInList(prev, member.user_id))
                       }
                     />
                     <div>
                       <p className="font-medium leading-none">{member.full_name || member.email}</p>
-                      <p className="mt-1 text-xs text-muted-foreground">{member.email}</p>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {member.role.replace('_', ' ')}
+                        {member.email ? ` · ${member.email}` : ''}
+                      </p>
                     </div>
                   </div>
                   {checked && <CheckCircle2 className="h-4 w-4 text-primary" />}
